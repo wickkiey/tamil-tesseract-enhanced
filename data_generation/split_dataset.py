@@ -1,4 +1,4 @@
-"""Labelled l_* line naming and building a train/val/test dataset from s_* and l_* line pairs.
+"""Build train/val/test datasets from synthetic, labelled and LLM-generated line pairs.
 
 The output is the format ``python -m train`` consumes: ``<output>/<split>/<name>.png|.gt.txt``
 plus ``manifest.json``. Splits are leakage-safe and stable as the data folder grows:
@@ -21,11 +21,11 @@ from pathlib import Path
 import re
 import shutil
 
-from .common import (DIAGNOSTICS, LABELLED_PREFIX, SPLITS, SYNTHETIC_PREFIX, digest, image_for,
+from .common import (DIAGNOSTICS, LABELLED_PREFIX, LLM_PREFIX, SPLITS, SYNTHETIC_PREFIX, digest, image_for,
                      normalized, write_json)
 
 SOURCE_PATTERN = re.compile(r"[A-Za-z0-9-]+")
-_LABEL_STEM = re.compile(r"l_([A-Za-z0-9-]+)_(.+)")
+_LABEL_STEM = re.compile(r"(?:l_|llm_)([A-Za-z0-9-]+)_(.+)")
 _PAGE = re.compile(r"(p\d+)_")
 
 
@@ -50,13 +50,14 @@ def parse_label_stem(stem: str) -> tuple[str, str]:
     """Return (source, group). Lines on the same page share a group so they never span splits."""
     match = _LABEL_STEM.fullmatch(stem)
     if match is None:
-        raise ValueError(f"Labelled file name must look like l_<source>_<name>: {stem}")
+        raise ValueError(f"Line file name must look like l_<source>_<name> or llm_<source>_<name>: {stem}")
     source, rest = match.groups()
     page = _PAGE.match(rest)
     return source, f"{source}_{page.group(1) if page else rest}"
 
 
-KINDS = ("synthetic", "labelled")
+KINDS = ("synthetic", "labelled", "llm")
+DEFAULT_KINDS = ("synthetic", "labelled")
 _SYNTHETIC_STEM = re.compile(r"s_([0-9a-f]{16})_([A-Za-z0-9_-]+)_(\d+)")
 
 
@@ -114,7 +115,7 @@ class Line:
     stem: str
     image: Path
     text: str
-    kind: str  # "synthetic" or "labelled"
+    kind: str  # "synthetic", "labelled", or "llm"
     group: str
     source_id: str
     profile: str
@@ -131,8 +132,8 @@ def profile_categories(profiles_path: Path | None) -> dict[str, str]:
             if isinstance(item, dict) and isinstance(item.get("name"), str) and isinstance(item.get("category"), str)}
 
 
-def discover(data_dir: Path, include: tuple[str, ...] = KINDS, profiles_path: Path | None = None) -> list[Line]:
-    """Read every ``s_*`` / ``l_*`` line pair in ``data_dir``; other files are ignored."""
+def discover(data_dir: Path, include: tuple[str, ...] = DEFAULT_KINDS, profiles_path: Path | None = None) -> list[Line]:
+    """Read selected ``s_*``, ``l_*`` and ``llm_*`` line pairs; other files are ignored."""
     if not data_dir.is_dir():
         raise FileNotFoundError(f"Data folder missing: {data_dir}")
     unknown = sorted(set(include) - set(KINDS))
@@ -147,6 +148,8 @@ def discover(data_dir: Path, include: tuple[str, ...] = KINDS, profiles_path: Pa
             kind = "synthetic"
         elif stem.startswith(LABELLED_PREFIX):
             kind = "labelled"
+        elif stem.startswith(LLM_PREFIX):
+            kind = "llm"
         else:
             ignored += 1
             continue
@@ -172,7 +175,7 @@ def discover(data_dir: Path, include: tuple[str, ...] = KINDS, profiles_path: Pa
             lines.append(Line(stem, image, text, kind, f"page:{group}", f"real:{group}",
                               "real", "real", text_hash, image_hash))
     if ignored:
-        print(f"Ignored {ignored} line pair(s) without an {SYNTHETIC_PREFIX} or {LABELLED_PREFIX} prefix.")
+        print(f"Ignored {ignored} line pair(s) without an s_, l_, or llm_ prefix.")
     return lines
 
 
@@ -217,7 +220,7 @@ def assign_splits(lines: list[Line], val_ratio: float, test_ratio: float, seed: 
 
 
 def split_dataset(data_dir: Path, output: Path, val_ratio: float = 0.1, test_ratio: float = 0.1,
-                  seed: int = 42, include: tuple[str, ...] = KINDS, profiles_path: Path | None = None,
+                  seed: int = 42, include: tuple[str, ...] = DEFAULT_KINDS, profiles_path: Path | None = None,
                   overwrite: bool = False) -> list[Sample]:
     lines = discover(data_dir, tuple(include), profiles_path)
     if not lines:

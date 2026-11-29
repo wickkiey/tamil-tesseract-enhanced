@@ -20,6 +20,7 @@ SPLITS = ("train", "val", "test")
 # Every line in the data folder is NAME.png|tif + NAME.gt.txt; the prefix tells its origin.
 SYNTHETIC_PREFIX = "s_"
 LABELLED_PREFIX = "l_"
+LLM_PREFIX = "llm_"
 IMAGE_SUFFIXES = (".png", ".tif")
 
 TARGETS = {

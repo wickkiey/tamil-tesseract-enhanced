@@ -37,7 +37,7 @@ def parser() -> argparse.ArgumentParser:
     spl.add_argument("--val-ratio", type=float)
     spl.add_argument("--test-ratio", type=float)
     spl.add_argument("--seed", type=int)
-    spl.add_argument("--include", nargs="+", choices=KINDS, help="Which line kinds to use (default: both)")
+    spl.add_argument("--include", nargs="+", choices=KINDS, help="Which line kinds to use (default: config)")
     spl.add_argument("--overwrite", action="store_true", help="Replace an existing split dataset")
     return cli
 

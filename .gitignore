@@ -19,3 +19,6 @@ models/**/*.list
 models/**/*.log
 data/*
 models/
+
+# LLM-generated line images and transcriptions can contain private PDF content.
+llm_dataset/

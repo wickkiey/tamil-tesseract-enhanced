@@ -25,8 +25,9 @@ data/
   meta/                                         synthetic.json, font_probe.json, probe_*.png
 ```
 
-Ground truth is one NFC-normalised UTF-8 line per `.gt.txt`. Files without an `s_`
-or `l_` prefix are ignored by `split`. Synthetic lines are reproducible from
+Ground truth is one NFC-normalised UTF-8 line per `.gt.txt`. The splitter also
+supports `llm_` pairs when explicitly selected; other prefixes are ignored.
+Synthetic lines are reproducible from
 `meta/synthetic.json`, so `.gitignore` excludes `data/s_*` and `data/meta/`; the
 hand-labelled `l_*` lines are not ignored.
 
@@ -92,6 +93,11 @@ folders of copied line pairs plus `manifest.json` (hashes, kinds, splits) and
 
 `data/` is never modified; training writes its `.box`/`.lstmf` files into the split
 dataset. Use `--overwrite` to rebuild an existing split dataset.
+
+For machine-generated labels, see the [LLM notebook](../llm_data_generation/generate.ipynb).
+It saves `llm_*` pairs separately in `llm_dataset/`. Review them, then use
+`python -m data_generation split --data llm_dataset --include llm --output artifacts/llm-split`.
+The default split selection remains synthetic and human-labelled data.
 
 ## Files
 
