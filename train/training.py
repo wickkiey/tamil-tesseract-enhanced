@@ -10,8 +10,9 @@ import unicodedata
 
 from PIL import Image
 
+from data_generation.split_dataset import load_manifest
+
 from .common import SPLITS, TRAIN_DIR, digest, normalized, run_tool, tool, write_json
-from .dataset import load_manifest
 
 DEFAULT_LSTM_CONFIG = TRAIN_DIR / "lstm.train"
 
@@ -42,7 +43,7 @@ def train(dataset: Path, output: Path, base: Path, name: str, iterations: int,
     if output.exists() and any(output.iterdir()):
         raise ValueError(f"Training output is nonempty; choose a new directory: {output}")
     if not base.is_file():
-        raise FileNotFoundError(f"Base model missing: {base}. Run setup.")
+        raise FileNotFoundError(f"Base model missing: {base}. Run `python -m data_generation setup`.")
     tesseract, trainer, combine, evaluator = (
         tool(t) for t in ("tesseract", "lstmtraining", "combine_tessdata", "lstmeval"))
     output.mkdir(parents=True, exist_ok=True)

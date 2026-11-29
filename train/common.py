@@ -1,51 +1,20 @@
-"""Shared constants and small helpers used by every training-pipeline stage."""
+"""Shared constants, helpers and ``train/config.toml`` loading for the training stages."""
 
 from __future__ import annotations
 
-import hashlib
-import json
 from pathlib import Path
 import shutil
 import subprocess
-import unicodedata
-import urllib.request
 
+from data_generation.common import Config as _BaseConfig
+from data_generation.common import (DIAGNOSTICS, PROBES, ROOT, SPLITS, TARGETS, digest, normalized,
+                                    write_json)
 
 TRAIN_DIR = Path(__file__).resolve().parent
-ROOT = TRAIN_DIR.parent  # repository root
-SPLITS = ("train", "val", "test")
-TARGETS = {
-    "ai": ("லை", "ளை", "ணை", "னை"),
-    "nedil": ("ணா", "றா", "னா"),
-    "older_i": ("கி", "கீ", "சி", "சீ", "தி", "தீ"),
-}
-PROBES = tuple(dict.fromkeys(t for group in TARGETS.values() for t in group)) + (
-    "ணொ", "ணோ", "றொ", "றோ", "னொ", "னோ", "ஔ", "ஊ",
-)
-DIAGNOSTICS = (
-    "ணா றா னா ணை லை ளை னை ணொ றொ னொ ணோ றோ னோ.",
-    "ணோ றோ னோ ணொ றொ னொ ணை லை ளை னை ணா றா னா.",
-    "ணை லை ளை னை ணா றா னா ணோ றோ னோ ணொ றொ னொ.",
-)
+DEFAULT_CONFIG = TRAIN_DIR / "config.toml"
 
-
-def digest(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
-ZERO_WIDTH_NON_JOINER = "\u200c"
-
-
-def normalized(text: str) -> str:
-    text = unicodedata.normalize("NFC", text.replace(ZERO_WIDTH_NON_JOINER, "").strip())
-    if not text or any(unicodedata.category(c).startswith("C") for c in text):
-        raise ValueError("Transcription must be a nonempty single line without control characters.")
-    return text
-
-
-def write_json(path: Path, value: object) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+__all__ = ["Config", "DEFAULT_CONFIG", "DIAGNOSTICS", "PROBES", "ROOT", "SPLITS", "TARGETS", "TRAIN_DIR", "digest", "normalized",
+           "run_tool", "tool", "write_json"]
 
 
 def run_tool(args: list[str], log: Path | None = None, include_stderr: bool = False) -> str:
@@ -68,18 +37,6 @@ def tool(name: str) -> str:
     return found
 
 
-def download(url: str, destination: Path) -> None:
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    if destination.exists():
-        if destination.stat().st_size == 0:
-            raise ValueError(f"Empty asset: {destination}")
-        return
-    temporary = destination.with_suffix(destination.suffix + ".part")
-    try:
-        request = urllib.request.Request(url, headers={"User-Agent": "Tamil-OCR-dataset/1.0"})
-        with urllib.request.urlopen(request, timeout=120) as response, temporary.open("wb") as handle:
-            shutil.copyfileobj(response, handle)
-        temporary.replace(destination)
-    finally:
-        if temporary.exists():
-            temporary.unlink()
+class Config(_BaseConfig):
+    """Loads ``train/config.toml`` by default; command-line flags take priority."""
+    default_path = DEFAULT_CONFIG

@@ -4,7 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from ocr_confidence import parse_confidence, parse_words, tesseract_confidence, tesseract_words
+from data_generation.label_helpers import parse_confidence, parse_words, tesseract_confidence, tesseract_words
 
 
 class OcrConfidenceTests(unittest.TestCase):
@@ -39,7 +39,7 @@ class OcrConfidenceTests(unittest.TestCase):
                 config_contents.append(Path(args[-1]).read_text(encoding="utf-8"))
                 return SimpleNamespace(returncode=0, stdout=self.tsv, stderr="")
 
-            with patch("ocr_confidence.subprocess.run", side_effect=fake_run):
+            with patch("data_generation.label_helpers.subprocess.run", side_effect=fake_run):
                 words = tesseract_words(MagicMock(), str(model))
                 confidence = tesseract_confidence(MagicMock(), str(model))
             self.assertEqual(words, [("abc", 90.0), ("de", 80.0)])

@@ -9,22 +9,26 @@ Adjust absolute paths if you move the project.
 
 | Artifact | Purpose |
 |---|---|
-| [train](../train) | Pipeline package (one module per stage) and [config.toml](../train/config.toml) |
+| [data_generation](../data_generation) | Setup, synthetic lines, PDF labeller, label import and split; [config.toml](../data_generation/config.toml) |
+| [train](../train) | Training package (train, evaluate, improve, promote, run) and [config.toml](../train/config.toml) |
 | [inference/](../inference/) | Download the pinned model and run it on a new image |
-| [profiles.json](../train/profiles.json) | Fonts, OpenType features and typography categories |
+| [profiles.json](../data_generation/profiles.json) | Fonts, OpenType features and typography categories |
 | `assets/fonts` | Downloaded fonts and licenses |
 | `assets/models/tam.traineddata` | Original floating-point Tamil baseline |
 | `assets/provenance.json` | Download URLs, licenses and hashes |
-| `runs/demo/dataset` | Original 180-pair smoke dataset |
-| `runs/demo/model/tam_historical.traineddata` | Exported smoke model, not a production-certified model |
+| `data/` | Flat folder of `s_*` synthetic and `l_*` labelled line pairs |
+| `data/meta/` | `synthetic.json`, `font_probe.json` and `probe_*.png` from `synthetic` |
+| `artifacts/dataset` | Train/val/test dataset written by `python -m data_generation split` |
+| `artifacts/model`, `artifacts/evaluation` | Default training and evaluation outputs |
+| `artifacts/improve`, `artifacts/releases`, `artifacts/run` | Improve iterations, promoted models, one-command runs |
 | `models/approved-v1` | Tracked, shareable release of the smoke model plus `manifest.json` |
-| `runs/demo/evaluation` | Original smoke metrics and predictions |
-| `runs/expanded/dataset` | 18,000 pairs; generated but not yet trained |
 
-The local Git repository tracks source, tests, documentation and shareable model
-releases under `models\`. Assets, datasets, training checkpoints, logs and Python
-caches are ignored, not deleted. Back up these ignored files separately if you need
-to preserve an exact experiment.
+The local Git repository tracks source, tests, documentation, labelled `data/l_*`
+lines and shareable model releases under `models\`. Assets, `artifacts\`,
+synthetic `data/s_*` lines, `data/meta/`, training checkpoints, logs and Python
+caches are ignored, not deleted. Synthetic lines can be regenerated with
+`python -m data_generation synthetic --lines N --variants N`. Back up ignored
+files separately if you need to preserve an exact experiment.
 
 Tracked model releases use this layout:
 
@@ -37,11 +41,11 @@ models/
 ```
 
 Only exported `.traineddata` files and their `manifest.json` belong in `models\`;
-training checkpoints and `.lstm` components stay under `runs\`.
+training checkpoints and `.lstm` components stay under `artifacts\`.
 
-The original and expanded experiments can share text. Never train on one dataset's
-training split and claim independent accuracy on another dataset's test split
-without checking for overlap.
+Split datasets built with different seeds, ratios or data can share text. Never
+train on one dataset's training split and claim independent accuracy on another
+dataset's test split without checking for overlap.
 
 ## 2. Prepare the environment
 
@@ -52,7 +56,7 @@ python -m pip install -r requirements.txt
 
 tesseract --version
 for t in tesseract combine_tessdata lstmtraining lstmeval; do command -v "$t"; done
-python -m train setup
+python -m data_generation setup
 python -m unittest discover -s tests -v
 ```
 
@@ -68,6 +72,17 @@ download URLs may change.
 
 The commands below use the virtual-environment interpreter explicitly. If you
 already installed the requirements into your current Python, `python` also works.
+
+Typical workflow:
+
+```bash
+python -m data_generation setup
+python -m data_generation synthetic            # data/s_*
+python -m data_generation label                # data/l_<source>_pNNN_lNNN
+python -m data_generation split                # data/ -> artifacts/dataset
+python -m train train --dataset artifacts/dataset
+python -m train evaluate
+```
 
 ## 3. Required ground-truth format
 
@@ -96,8 +111,8 @@ Rules:
 7. Keep all hooks, pulli and vowel marks inside the crop, with a small margin.
 8. Exclude illegible lines until a qualified reviewer can label them reliably.
 
-The importer validates files and hashes, but cannot determine whether a human
-transcription is linguistically correct. Arrange a second review for historical
+The importer and `split` validate files and hashes, but cannot determine whether a
+human transcription is linguistically correct. Arrange a second review for historical
 forms. Training generates whole-line `.box` and `.lstmf` files automatically.
 
 ## 4. Add more synthetic data
@@ -105,22 +120,24 @@ forms. Training generates whole-line `.box` and `.lstmf` files automatically.
 ### A. More images using the existing starter
 
 ```bash
-python -m train generate \
-  --dataset runs/synthetic-v2/dataset \
-  --lines 1500 --variants 4 --seed 42
+python -m data_generation synthetic \
+  --lines 1500 --variants 4 --seed 42 --overwrite
 ```
 
-With six profiles, this makes **36,000 pairs**:
-`1,500 unique text lines x 6 profiles x 4 variants`.
+With six profiles, this makes **36,000 pairs** in `data/`:
+`1,500 unique text lines x 6 profiles x 4 variants`. Each is saved as
+`s_<texthash16>_<profile>_<variant>.png` + `.gt.txt`.
 
 - `--lines` counts unique normalized transcriptions, not images.
 - Variant 0 is clean; other variants add modest rotation, blur and speckle.
 - Sizes vary between 40, 48 and 56 pixels.
 - The built-in maximum is **1,731 unique lines**, including three diagnostic lines.
 - Increasing variants adds visual diversity, not new language content.
-- Outputs must be new or empty. Generation does **not** append to an existing dataset.
+- `synthetic` refuses to run when `s_*` files already exist unless you pass
+  `--overwrite`, which replaces only `s_*` files and keeps `l_*` labelled lines.
+- `synthetic` does not assign splits; run `python -m data_generation split` afterwards.
 
-Inspect generated `probe_*.png` sheets and `font_probe.json` before training.
+Inspect `data/meta/probe_*.png` sheets and `data/meta/font_probe.json` before training.
 The historical Korkai profile is verified to change all seven key ai/nedil clusters.
 Vaagai is an archival typeface revival. Neither font guarantees a match to every
 historical book.
@@ -139,22 +156,21 @@ Blank corpus lines are skipped; normalized duplicate lines are deduplicated.
 Choose `--lines` no greater than the number of unique lines:
 
 ```bash
-python -m train generate \
-  --dataset runs/corpus-v2/dataset \
+python -m data_generation synthetic \
   --corpus assets/corpora/tamil-v2.txt \
-  --lines 5000 --variants 3 --seed 42
+  --lines 5000 --variants 3 --seed 42 --overwrite
 ```
 
 With six profiles, this makes **90,000 pairs**. A custom corpus is not automatically
-augmented with the built-in diagnostic lines. Check `generation.json`, especially
-`target_occurrences_by_split`; absent targets cannot have a meaningful accuracy.
+augmented with the built-in diagnostic lines. Check `data/meta/synthetic.json`,
+especially `target_occurrences`; absent targets cannot have a meaningful accuracy.
 Long text becomes wide line images: prefer realistic line lengths rather than
 whole paragraphs.
 
 ### C. Add another historical font
 
 Acquire a Unicode TTF/OTF font with permission to use it, store it under
-`assets/fonts`, and retain its license. Add a profile to [profiles.json](../train/profiles.json):
+`assets/fonts`, and retain its license. Add a profile to [profiles.json](../data_generation/profiles.json):
 
 ```json
 {
@@ -176,23 +192,35 @@ otherwise it is rejected. For a font whose historical shapes are the default
 rather than optional features, use `archival` and verify the specimens manually.
 Do not relabel modern glyphs as historical merely to bypass checks.
 
-Generate into a new dataset after changing profiles. This workflow does not
+Regenerate synthetic lines (`--overwrite`) and re-split after changing profiles. This workflow does not
 convert Bamini/TAB/TAM encoded text or support actual Vatteluttu transcription.
 New output characters need charset expansion, which is not implemented.
 
 ### D. Dataset versions versus a fixed benchmark
 
-Synthetic splitting is approximately 80/10/10 by normalized text. All font/noise
-variants of the same text stay together. Fonts are shared across splits.
+`python -m data_generation split` reads `data/` and writes
+`artifacts/dataset/{train,val,test}` plus `manifest.json` and `split.json`:
 
-Changing the corpus size or seed can change the split assigned to existing text,
-even with the same seed. Therefore:
+```bash
+python -m data_generation split \
+  --output artifacts/dataset --val-ratio 0.1 --test-ratio 0.1 --seed 42
+```
 
-- Treat regeneration as a **new dataset version**, not a safe append.
-- Do not continue a previously trained model on regenerated data and reuse an old
-  synthetic test set unless you have checked transcription overlap.
-- For a rigorous fixed benchmark, reserve entire real books for test, exclude
-  their repeated lines from training, and compare candidates on that benchmark.
+Lines that share a normalized transcription, an identical image, or a labelled
+page form one group and always land in the same split, so all font/noise variants
+of the same text stay together. Fonts are shared across splits. Each group's split
+comes from a seeded hash of the group, so adding data never moves existing groups.
+The three built-in diagnostic lines are pinned to train, val and test respectively.
+Use `--include synthetic labelled` to choose line kinds and `--overwrite` to replace
+an existing split dataset.
+
+Changing `--seed` or the ratios reshuffles which groups land in val/test. Therefore:
+
+- Treat a split with different settings as a **new dataset version**.
+- Do not continue a previously trained model on a re-split dataset and reuse an old
+  test set unless you have checked transcription overlap.
+- For a rigorous fixed benchmark, keep the split settings fixed and compare
+  candidates on the same test pages.
 - Keep validation for tuning. Do not repeatedly tune choices using test scores.
 
 The built-in diagnostic lines reorder the same target words across splits.
@@ -200,20 +228,24 @@ Their scores are glyph stress tests, not independent language generalization.
 
 ## 5. Add real scanned data later
 
-Create a working dataset version before modifying the existing one:
+### A. Label a PDF with the Streamlit labeller
 
 ```bash
-New-Item -ItemType Directory -Path runs/mixed-v1
-Copy-Item -LiteralPath runs/expanded/dataset -Destination runs/mixed-v1/dataset -Recurse
+python -m data_generation label
+# or: streamlit run data_generation/label_pdf.py
 ```
 
-The copied manifest uses relative image paths, so it remains valid. Old generated
-training files, if present, will be regenerated during training.
+Each labelled line is saved into `data/` as `l_<source>_p001_l002.png` +
+`.gt.txt` (page 1, line 2). The source id uses letters, digits and hyphens and
+defaults to the PDF file name. Labeller settings, including the Tesseract models
+it offers and `output_dir` (`data`), are in `data_generation/labeling_config.json`.
+
+### B. Import existing line pairs
 
 Prepare one nonrecursive import folder per real book:
 
 ```text
-assets/real/book001/
+assets/real/book002/
   p012_l003.png
   p012_l003.gt.txt
   p012_l004.tif
@@ -221,63 +253,56 @@ assets/real/book001/
 ```
 
 The importer supports lowercase `.png` or `.tif`, exactly one image per label.
-Do not place both image formats with the same basename. Full-page segmentation,
-PDF conversion and manual annotation are preparation tasks, not automated by this
-pipeline.
-
-Import distinct books into distinct splits:
+Do not place both image formats with the same basename. Full-page segmentation
+and PDF conversion outside the labeller are preparation tasks, not automated by
+this pipeline.
 
 ```bash
-python -m train import-real \
-  --dataset runs/mixed-v1/dataset --directory assets/real/book001 \
-  --source-id book001 --split train
-
-python -m train import-real \
-  --dataset runs/mixed-v1/dataset --directory assets/real/book002 \
-  --source-id book002 --split val
-
-python -m train import-real \
-  --dataset runs/mixed-v1/dataset --directory assets/real/book003 \
-  --source-id book003 --split test
+python -m data_generation import-labels \
+  --directory assets/real/book002 --source-id book002
 ```
 
-Keep every page of a source in the same split. Source IDs use letters, digits,
-hyphens or underscores. New pages of `book001` can later be imported into `train\
-from another folder; reuse the same source ID and unique page/line basenames.
+Pairs are copied into `data/` as `l_book002_NAME.png|tif` + `.gt.txt`. Existing
+files with the same name are rejected unless you pass `--overwrite`. New pages of
+`book002` can later be imported from another folder; reuse the same source ID and
+unique page/line basenames.
 
-The manifest records source IDs and text/image hashes. Cross-split duplicate text
-or identical image bytes are rejected, even when source names differ. This is
-conservative: common repeated headings may need to be excluded. Do not bypass the
-check by changing source IDs.
+### C. Re-split
 
-Do not manually drop pairs into `train` and expect training to discover them;
-training uses the manifest. Do not edit already imported labels/images in place:
-hash validation will reject the edits. For corrections, prepare corrected source
-pairs and rebuild a fresh mixed dataset from the original synthetic version,
-then reimport the corrected sources. There is no update/delete command.
+There is no per-split import. Run `python -m data_generation split` again; it
+assigns labelled lines **per page**, so a book can appear in several splits but a
+page never does. Duplicate normalized text or identical image bytes always share a
+split, even when source names differ.
+
+Do not manually drop pairs into `artifacts/dataset/train` and expect training to
+discover them; training uses the manifest. Do not edit split dataset files in
+place: hash validation will reject the edits. For corrections, fix the pair in
+`data/` and re-run `split` (with `--overwrite` or a new `--output`).
 
 Data proportions matter: 50 real lines mixed into 14,400 synthetic training lines
 have limited influence. Expand reviewed real data and compare different mixtures
-on validation. The current trainer has no real/synthetic weighting parameter.
+on validation (for example with `--include labelled`). The current trainer has no
+real/synthetic weighting parameter.
 
 ## 6. Train and export a model
 
-Train the expanded synthetic dataset from the original Tamil model:
+Train the split dataset from the original Tamil model:
 
 ```bash
 python -m train train \
-  --dataset runs/expanded/dataset \
-  --output runs/expanded/model \
+  --dataset artifacts/dataset \
+  --output artifacts/model \
   --model-name tam_historical \
   --iterations 5000 --learning-rate 0.0001
 ```
 
-Or train your mixed dataset:
+Or split into a versioned dataset and train it:
 
 ```bash
+python -m data_generation split --output artifacts/mixed-v1/dataset
 python -m train train \
-  --dataset runs/mixed-v1/dataset \
-  --output runs/mixed-v1/model \
+  --dataset artifacts/mixed-v1/dataset \
+  --output artifacts/mixed-v1/model \
   --model-name tam_historical_v1 \
   --iterations 5000 --learning-rate 0.0001
 ```
@@ -295,7 +320,7 @@ What happens:
 The runtime model for the mixed example is:
 
 ```text
-runs/mixed-v1/model/tam_historical_v1.traineddata
+artifacts/mixed-v1/model/tam_historical_v1.traineddata
 ```
 
 Also preserve `training.json`, `training.log`, checkpoint scores, dataset
@@ -312,16 +337,18 @@ The default export remains floating-point and can be used as the next base:
 
 ```bash
 python -m train train \
-  --dataset runs/mixed-v2/dataset \
-  --output runs/mixed-v2/model \
-  --base runs/mixed-v1/model/tam_historical_v1.traineddata \
+  --dataset artifacts/mixed-v2/dataset \
+  --output artifacts/mixed-v2/model \
+  --base artifacts/mixed-v1/model/tam_historical_v1.traineddata \
   --model-name tam_historical_v2 --iterations 5000
 ```
 
-Create `mixed-v2` by copying `mixed-v1` and adding reviewed sources without moving
-existing samples between splits. Include representative previous/modern data to
-reduce forgetting. This starts a new adaptation run from recognition weights;
-it is **not** an optimizer-state resume from an interrupted checkpoint.
+Create `mixed-v2` by adding reviewed sources to `data/` and running
+`python -m data_generation split --output artifacts/mixed-v2/dataset` with the same
+seed and ratios; existing groups keep their splits. Include representative
+previous/modern data to reduce forgetting. This starts a new adaptation run from
+recognition weights; it is **not** an optimizer-state resume from an interrupted
+checkpoint.
 
 For interrupted/failed runs, inspect the log and rerun into a new output directory.
 The CLI has no automatic checkpoint-resume command. Do not delete your last
@@ -331,9 +358,9 @@ working model while experimenting.
 
 ```bash
 python -m train evaluate \
-  --dataset runs/mixed-v1/dataset \
-  --model runs/mixed-v1/model/tam_historical_v1.traineddata \
-  --output runs/mixed-v1/evaluation
+  --dataset artifacts/mixed-v1/dataset \
+  --model artifacts/mixed-v1/model/tam_historical_v1.traineddata \
+  --output artifacts/mixed-v1/evaluation
 ```
 
 The default baseline is the original downloaded `tam`. To compare against the
@@ -341,14 +368,15 @@ previous custom model instead:
 
 ```bash
 python -m train evaluate \
-  --dataset runs/mixed-v2/dataset \
-  --base runs/mixed-v1/model/tam_historical_v1.traineddata \
-  --model runs/mixed-v2/model/tam_historical_v2.traineddata \
-  --output runs/mixed-v2/previous-model-comparison
+  --dataset artifacts/mixed-v2/dataset \
+  --base artifacts/mixed-v1/model/tam_historical_v1.traineddata \
+  --model artifacts/mixed-v2/model/tam_historical_v2.traineddata \
+  --output artifacts/mixed-v2/previous-model-comparison
 ```
 
 Use `--split val` for development comparisons; the default is `test`.
-Keep a fresh output folder for every evaluation.
+Keep a fresh output folder for every evaluation. Accuracy is also saved to
+`models/<name>/` (`--name`, default: the model file name).
 
 | Metric | Interpretation |
 |---|---|
@@ -375,7 +403,7 @@ Read the important groups with Python:
 ```bash
 python - <<'EOF'
 import json
-m = json.load(open('runs/mixed-v1/evaluation/metrics.json', encoding='utf-8'))['models']
+m = json.load(open('artifacts/mixed-v1/evaluation/metrics.json', encoding='utf-8'))['models']
 print(m['baseline']['overall'])
 print(m['finetuned']['overall'])
 print(m['finetuned']['by_group'].get('kind:real'))
@@ -403,10 +431,10 @@ python -m inference download
 This example uses a generated test line:
 
 ```bash
-image=$(ls runs/demo/dataset/test/*.png | head -n 1)
+image=$(ls artifacts/dataset/test/*.png | head -n 1)
 python -m inference run \
   --image "$image" \
-  --psm 7 --output runs/inference/demo-line.txt
+  --psm 7 --output artifacts/inference/demo-line.txt
 ```
 
 For a real new line, replace `--image` and pass `--model` to select another
@@ -416,7 +444,7 @@ release:
 python -m inference run \
   --image assets/incoming/line001.png \
   --model models/approved-v1/tam_historical.traineddata \
-  --psm 7 --output runs/inference/line001.txt
+  --psm 7 --output artifacts/inference/line001.txt
 ```
 
 The command:
@@ -426,7 +454,7 @@ The command:
 - Runs LSTM inference with `--oem 1`.
 - Prints NFC Unicode text and optionally saves UTF-8 text with LF endings.
 - Preserves internal line breaks for blocks/pages.
-- Logs commands and diagnostics to `runs/inference.log` by default; use `--log\
+- Logs commands and diagnostics to `artifacts/inference.log` by default; use `--log\
   to change the path.
 - Refuses to overwrite existing output or use an input/model as a log.
 - Returns a nonzero exit code for missing inputs, OCR failure or empty output.
@@ -449,7 +477,7 @@ For a page:
 ```bash
 python -m inference run \
   --image assets/incoming/page001.png \
-  --psm 3 --output runs/inference/page001.txt
+  --psm 3 --output artifacts/inference/page001.txt
 ```
 
 The command does not deskew, crop, convert PDFs, correct spelling or detect
@@ -469,7 +497,7 @@ text = recognize(
     image=Path(r"assets/incoming/line001.png"),
     model=Path(r"models/approved-v1/tam_historical.traineddata"),
     psm=7,
-    log=Path(r"runs/inference/python-api.log"),
+    log=Path(r"artifacts/inference/python-api.log"),
 )
 print(text)
 ```
@@ -528,8 +556,8 @@ separately tested configuration.
 | Historical feature absent/no pixel changes | Verify actual GSUB features and specimen shapes |
 | Base charset lacks a character | Use supported labels; charset expansion is currently out of scope |
 | Output is nonempty | Choose a new versioned output directory |
-| Hash changed | Rebuild/reimport a corrected dataset; do not hand-edit manifest hashes |
-| Leakage error | Keep books and duplicate lines/images within one split |
+| Hash changed | Fix the pair in `data/` and re-run `split`; do not hand-edit manifest hashes |
+| Leakage error | Re-run `split`; it keeps pages and duplicate lines/images within one split |
 | No OCR text | Check crop, contrast, margins, orientation, PSM and model |
 | Model cannot load | Check file existence, folder path, filename stem and Tesseract version |
 | Tamil looks corrupted in terminal | Use the UTF-8 output file and a Tamil-capable editor font |
@@ -543,8 +571,8 @@ can interpret CRLF's CR as part of a filename. Avoid hand-rewriting those lists.
 
 1. Inspect prediction errors and identify missing typography/document families.
 2. Prepare reviewed real lines or correctly shaped synthetic coverage.
-3. Version the dataset; retain existing source assignments and untouched test data.
-4. Generate/import through the CLI so manifests and hashes stay consistent.
+3. Version the dataset; keep split seed/ratios fixed so existing groups and test pages stay put.
+4. Generate/label/import and split through the CLI so manifests and hashes stay consistent.
 5. Train into a new model directory.
 6. Compare original, previous and candidate models on validation.
 7. Freeze the candidate, then evaluate on the untouched real test benchmark.
@@ -564,31 +592,30 @@ in `train/config.toml`:
 python -m train improve                 # wait for labels and keep fine-tuning
 python -m train improve --once          # single iteration, no waiting
 python -m train improve --margin 0.02 --max-iterations 5 --wait-seconds 120
-python -m train.improve --labels runs/labeled/dataset
+python -m train improve --data data
 ```
 
 Each iteration:
 
-1. Copies `synthetic_dataset` into a fresh `output/iter-NNN/dataset`.
-2. Imports all current `*.png`/`*.tif` + `*.gt.txt` pairs from `labels` into the
-   train split (and optional `real_test_labels` into the test split).
-3. Fine-tunes from the previous iteration's exported model; the first iteration
+1. Re-splits `data/` (using the `[split]` settings in
+   `data_generation/config.toml`) into a fresh `output/iter-NNN/dataset`, so real
+   `l_*` lines reach train, val and test through the page-level split.
+2. Fine-tunes from the previous iteration's exported model; the first iteration
    starts from `base` or the original Tesseract `paths.base_model`.
-4. Evaluates the original Tesseract model and the fine-tuned model on `split`,
+3. Evaluates the original Tesseract model and the fine-tuned model on `split`,
    printing CER, WER, character accuracy, grapheme accuracy and exact-line accuracy
    in the training output.
-5. Appends the comparison to `output/accuracy_history.json` and stops when
+4. Appends the comparison to `output/accuracy_history.json` and stops when
    fine-tuned accuracy exceeds baseline accuracy by `margin` (or after
    `max_iterations`; `0` means keep looping while labels keep arriving).
 
-New or edited label pairs trigger the next iteration; the script polls every
-`wait_seconds` until `timeout` (`0` = indefinitely). Re-running resumes with the
-last model and last known label fingerprints. Use a separate
-`real_test_labels` folder with held-out scans if you want this pass/fail check to
-measure real-book accuracy rather than synthetic test accuracy.
+The default `output` is `artifacts/improve`. New or edited `l_*` label pairs in
+`data/` trigger the next iteration; the script polls every `wait_seconds` until
+`timeout` (`0` = indefinitely). Re-running resumes with the last model and last
+known label fingerprints.
 
 After a run, `python -m train promote` reads `accuracy_history.json`, copies the
 best-scoring iteration (highest accuracy or lowest error, selectable with
-`--metric`) into `runs/model/<model_name>/` with `accuracy.json`, `metrics.json`
-and `manifest.json`, and updates `labeling_config.json` so Streamlit defaults to
+`--metric`) into `artifacts/releases/<model_name>/` with `accuracy.json`, `metrics.json`
+and `manifest.json`, and updates `data_generation/labeling_config.json` so Streamlit defaults to
 that model. Use `--no-update-config` to leave the labeller untouched.

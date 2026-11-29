@@ -2,7 +2,7 @@
 
 This directory holds shareable Tesseract LSTM model releases. Only exported
 `.traineddata` files and their metadata are tracked; training checkpoints,
-`.lstm` components, sample lists and logs stay under `runs/` (gitignored).
+`.lstm` components, sample lists and logs stay under `artifacts/` (gitignored).
 
 ## Layout
 
@@ -24,6 +24,8 @@ models/
   `models/<name>/` (see [train/README.md](../train/README.md#5-evaluate)).
 - Keep `manifest.json` next to the model. It records the model hash, dataset
   version, training settings, metrics and licenses.
+- `python -m train promote` copies the best improve iteration to
+  `artifacts/releases/<model_name>/`; copy a release here only once it is approved.
 
 ## Using a model
 

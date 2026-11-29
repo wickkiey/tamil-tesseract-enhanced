@@ -2,7 +2,13 @@
 __pycache__/
 assets/
 runs/
+artifacts/
 *.egg-info/
+
+# Synthetic lines are reproducible with `python -m data_generation synthetic`;
+# hand-labelled l_* lines in data/ are kept visible to git.
+data/s_*
+data/meta/
 
 # Model releases are tracked (models/**/*.traineddata + manifest.json);
 # keep training-only artifacts out of them.
@@ -11,3 +17,4 @@ models/**/*.lstm
 models/**/*.lstm-*
 models/**/*.list
 models/**/*.log
+data/*

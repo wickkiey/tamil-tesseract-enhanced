@@ -5,8 +5,7 @@ import tempfile
 import unittest
 
 from train import promote
-from train.common import write_json
-from train.config import Config
+from train.common import Config, write_json
 
 
 class PromoteHelpersTests(unittest.TestCase):
@@ -54,7 +53,7 @@ class PromoteTests(unittest.TestCase):
             write_json(history, records)
             labeling_config = root / "labeling_config.json"
             write_json(labeling_config, {"tesseract_models": {"tesseract": "assets/models/tam.traineddata"},
-                                         "output_dir": "runs/labeled/dataset"})
+                                         "output_dir": "data"})
             args = argparse.Namespace(history=history, output=root / "release", metric="character_accuracy",
                                       split=None, labeling_config=labeling_config, force=False,
                                       no_update_config=False)
@@ -70,7 +69,7 @@ class PromoteTests(unittest.TestCase):
             self.assertEqual(config["tesseract_models"]["finetuned"],
                              promote.relative_path(release / "tam_iter002.traineddata"))
             self.assertEqual(config["default_tesseract_model"], "finetuned")
-            self.assertEqual(config["output_dir"], "runs/labeled/dataset")
+            self.assertEqual(config["output_dir"], "data")
             with self.assertRaises(ValueError):
                 promote.promote(cfg, args)
 

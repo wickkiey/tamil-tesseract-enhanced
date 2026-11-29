@@ -1,0 +1,33 @@
+# Configuration for data generation, labelling and dataset splitting.
+#
+# Run any command with:   python -m data_generation <command> [--config path/to/other.toml]
+#   commands: setup | synthetic | label | import-labels | split
+# Command-line flags override the values below. Relative paths resolve against the repository root.
+
+[paths]
+assets_dir = "assets"                         # fonts + base model are downloaded here by `setup`
+profiles = "data_generation/profiles.json"    # font profiles (font file, OpenType features, category)
+data_dir = "data"                             # flat folder: s_* synthetic and l_* labelled line pairs
+
+[synthetic]
+corpus = ""                        # UTF-8 file, one Tamil line per row; "" = built-in starter corpus
+lines = 100                        # unique corpus lines to use (>= 10, <= lines in the corpus)
+variants = 2                       # images per line per profile; variant 0 is clean, 1+ rotated/blurred/noisy
+seed = 42
+font_sizes = [40, 48, 56]          # a size is picked at random (seeded) for each image
+
+[augment]                          # applied to variants >= 1
+rotation_deg = 0.6                 # random rotation in [-x, +x] degrees
+blur_min = 0.1                     # Gaussian blur radius range
+blur_max = 0.45
+
+[import_labels]                    # copy existing NAME.png|tif + NAME.gt.txt pairs into data/ as l_*
+directory = ""
+source_id = ""                     # letters/digits/hyphens, e.g. book002
+
+[split]                            # data/ -> train/val/test dataset for `python -m train`
+output = "artifacts/dataset"       # created by `split`; pass it to `python -m train train --dataset`
+val_ratio = 0.1                    # share of text/page groups held out for validation
+test_ratio = 0.1                   # share of text/page groups held out for testing
+seed = 42                          # changing the seed reshuffles which groups land in val/test
+include = ["synthetic", "labelled"]

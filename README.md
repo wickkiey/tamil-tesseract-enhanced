@@ -9,23 +9,32 @@ versus fine-tuned accuracy on an untouched test set.
 
 ## Code layout and configuration
 
-All pipeline code is in [`train/`](train/), with one module per stage and a single
+Data code is in [`data_generation/`](data_generation/) (config
+[`data_generation/config.toml`](data_generation/config.toml)): asset setup,
+synthetic lines, the PDF labeller, label import and the train/val/test split.
+Training code is in [`train/`](train/), with one module per stage and a single
 config file, [`train/config.toml`](train/config.toml). **See
-[train/README.md](train/README.md)** for a short run section for each stage: setup,
-generate data, import real data, train, evaluate and the continuous improvement loop.
+[train/README.md](train/README.md)** for a short run section for each stage.
+
+All line pairs live in one flat `data/` folder: `s_*` synthetic lines and `l_*`
+labelled lines. Generated outputs (split datasets, models, evaluations, improve
+iterations, releases) go to `artifacts/`.
 
 ```bash
-python -m train generate     # reads train/config.toml
-python -m train train
-python -m train evaluate     # saves accuracy to models/<name>/
-python -m train improve      # labels + synthetic -> fine-tune -> accuracy loop
+python -m data_generation setup        # fonts + base model -> assets/
+python -m data_generation synthetic    # data/s_*
+python -m data_generation label        # Streamlit labeller -> data/l_<source>_pNNN_lNNN
+python -m data_generation split        # data/ -> artifacts/dataset
+python -m train train --dataset artifacts/dataset
+python -m train evaluate               # saves accuracy to models/<name>/
+python -m train improve                # new labels -> re-split -> fine-tune -> accuracy loop
 ```
 
-Command-line flags override the config (`python -m train generate --lines 500`).
+Command-line flags override the config (`python -m data_generation synthetic --lines 500`).
 
 ## What the dataset covers
 
-Six rendering profiles are provided in [profiles.json](train/profiles.json):
+Six rendering profiles are provided in [profiles.json](data_generation/profiles.json):
 
 | Profile | Typeface and shaping | Purpose |
 |---|---|---|
@@ -45,7 +54,8 @@ a claim that every old book uses precisely these forms.
 
 Before rendering, the pipeline checks Unicode cmap coverage and enabled GSUB
 features. It then compares pixels with features disabled/enabled. A historical
-profile that changes no target probe is rejected. Each dataset includes:
+profile that changes no target probe is rejected. `synthetic` writes these to
+`data/meta/`, next to `synthetic.json`:
 
 - `font_probe.json`: changed-pixel counts per target cluster and font hash.
 - `probe_*.png`: comparison sheets; **left = features off, right = configured features**.
@@ -84,70 +94,45 @@ preserve your assets and provenance for reproducibility.
 
 ## One-command complete flow
 
-Small smoke test:
+`python -m train run` splits `data/` (using `data_generation/config.toml`), trains
+and evaluates in one go. It does not download assets or generate data, so create
+the data first. Small smoke test:
 
 ```bash
-python -m train run \
-  --output runs/my-smoke \
-  --lines 30 --variants 1 --iterations 50
+python -m data_generation setup
+python -m data_generation synthetic --lines 30 --variants 1
+python -m train run --output artifacts/my-smoke --iterations 50
 ```
 
-This produces 180 image/text pairs: 144 training, 18 validation, 18 test.
-`--lines` counts unique transcriptions; multiply by six profiles and `--variants\
-to get the number of images.
+This renders 180 image/text pairs into `data/`. `--lines` counts unique
+transcriptions; multiply by six profiles and `--variants` to get the number of
+images. The split assigns whole text/page groups to train/val/test by a seeded
+hash (about 80/10/10 by default), so exact per-split counts depend on the data.
 
-Larger first experiment:
+Larger first experiment (`--overwrite` replaces existing `s_*` files and keeps
+`l_*` labelled lines):
 
 ```bash
-python -m train run \
-  --output runs/experiment01 \
-  --lines 1000 --variants 3 --iterations 5000
+python -m data_generation synthetic --lines 1000 --variants 3 --overwrite
+python -m train run --output artifacts/experiment01 --iterations 5000
 ```
 
-This produces 18,000 pairs. Training time depends on the CPU and line lengths.
-Fifty iterations verifies plumbing; it is not enough to certify a production model.
-More iterations do not guarantee better held-out accuracy.
+This produces 18,000 synthetic pairs. Training time depends on the CPU and line
+lengths. Fifty iterations verifies plumbing; it is not enough to certify a
+production model. More iterations do not guarantee better held-out accuracy.
 
 Always use a **new output directory**. Existing nonempty outputs are rejected to
 avoid mixing datasets, checkpoints or metrics from different experiments.
 
-### Expanded local dataset
-
-The generated dataset at `runs/expanded/dataset` contains **18,000 image/text
-pairs**: 14,400 training, 1,800 validation and 1,800 test. It uses 1,000 unique
-transcriptions, all six profiles, and three variants per profile (seed 42).
-The original 180-pair dataset remains at `runs/demo/dataset`.
-
-Reproduce the expanded data without training:
-
-```bash
-python -m train setup
-python -m train generate \
-  --dataset runs/expanded-new/dataset --lines 1000 --variants 3 --seed 42
-```
-
-Train and evaluate the expanded data when ready:
-
-```bash
-python -m train train \
-  --dataset runs/expanded/dataset --output runs/expanded/model --iterations 5000
-python -m train evaluate \
-  --dataset runs/expanded/dataset --model runs/expanded/model/tam_historical.traineddata \
-  --output runs/expanded/evaluation
-```
-
-The expanded dataset has not been trained or evaluated yet; the smoke-run
-accuracy below applies only to the original demo. The two datasets are separate
-experiments and can share transcriptions: do not combine one experiment's
-training split with the other's test split.
-
 ### Local Git repository
 
-Source code, tests, profiles, training config, dependency requirements, this
-documentation and shareable model releases under `models\` are tracked. `assets\`,
-`runs\`, virtual environments and Python caches are ignored. Generated images,
-transcriptions and training checkpoints remain available locally but are not
-stored in Git. Use the setup/generation commands to recreate them, and preserve
+Source code, tests, profiles, configs, dependency requirements, this
+documentation, labelled `data/l_*` lines and shareable model releases under
+`models\` are tracked. `assets\`, `artifacts\`, `data/s_*`, `data/meta/`, virtual
+environments and Python caches are ignored. Synthetic lines, split datasets and
+training checkpoints remain available locally but are not stored in Git. Use the
+setup/synthetic commands to recreate them (for example
+`python -m data_generation synthetic --lines 1000 --variants 3`), and preserve
 asset provenance and hashes for exact reproducibility.
 
 Committed model releases follow the layout documented in [models/README.md](models/README.md).
@@ -163,7 +148,7 @@ word-list lines. It is original demonstration text, not a production language
 corpus; review grammar and replace it with representative, licensed text.
 The maximum built-in `--lines` is 1,731.
 
-One diagnostic line is reserved in each split, and each includes all 13 syllable
+One diagnostic line is pinned to each split by `split`, and each includes all 13 syllable
 examples from the old/new mapping chart: `ணா றா னா`, `ணை லை ளை னை`, and
 `ணொ றொ னொ ணோ றோ னோ`. Historical and modern font profiles render these same
 transcriptions with their configured glyph forms. Their accuracy is a **glyph
@@ -173,14 +158,14 @@ diagnostic and ordinary text.
 For your own UTF-8 corpus, provide one text line per line:
 
 ```bash
-python -m train run \
-  --output runs/custom01 --corpus corpus.txt \
-  --lines 2000 --variants 3 --iterations 5000
+python -m data_generation synthetic \
+  --corpus corpus.txt --lines 2000 --variants 3 --overwrite
+python -m train run --output artifacts/custom01 --iterations 5000
 ```
 
 Custom corpora are not modified with diagnostic lines. Check
-`dataset/generation.json` for target occurrence counts **by split**; an absent
-target is not measurable. The renderer refuses unsupported characters instead
+`data/meta/synthetic.json` for target occurrence counts; an absent target is
+not measurable. The renderer refuses unsupported characters instead
 of using font fallback.
 
 Variant 0 is clean. Additional variants use small rotation, blur, and speckle
@@ -191,26 +176,34 @@ These are modest scan proxies, not simulations of all historical printing defect
 ## Individual stages
 
 ```bash
-python -m train setup
-python -m train generate \
-  --dataset runs/dataset01 --lines 100 --variants 2
+python -m data_generation setup
+python -m data_generation synthetic --lines 100 --variants 2
+python -m data_generation split --output artifacts/dataset01
 python -m train train \
-  --dataset runs/dataset01 --output runs/model01 \
+  --dataset artifacts/dataset01 --output artifacts/model01 \
   --iterations 1000 --learning-rate 0.0001
 python -m train evaluate \
-  --dataset runs/dataset01 --model runs/model01/tam_historical.traineddata \
-  --output runs/metrics01
+  --dataset artifacts/dataset01 --model artifacts/model01/tam_historical.traineddata \
+  --output artifacts/metrics01
 ```
 
 Every image has a same-stem `.gt.txt` containing exactly one UTF-8 NFC text line.
 Typography changes the image, **not the Unicode label**.
 
 ```text
-dataset/
+data/
+  s_<texthash16>_<profile>_<variant>.png
+  s_<texthash16>_<profile>_<variant>.gt.txt
+  l_<source>_p001_l002.png
+  l_<source>_p001_l002.gt.txt
+  meta/
+    synthetic.json
+    font_probe.json
+    probe_korkai_historical.png
+
+artifacts/dataset/          (written by `python -m data_generation split`)
   manifest.json
-  generation.json
-  font_probe.json
-  probe_korkai_historical.png
+  split.json
   train/
     <id>.png
     <id>.gt.txt
@@ -223,6 +216,12 @@ dataset/
     <id>.gt.txt
 ```
 
+`split` groups lines that share a transcription, an identical image, or a
+labelled page, so a group never crosses splits. Each group's split comes from a
+seeded hash (`--seed`, `--val-ratio`, `--test-ratio`), so adding data never
+moves existing groups. Use `--include synthetic` or `--include labelled` to split
+only one kind, and `--overwrite` to replace an existing split dataset.
+
 The native training stage uses standard whole-line LSTM boxes and the explicit
 [training config](train/lstm.train). Training lists use LF, not Windows CRLF:
 native `lstmtraining` otherwise includes the CR in the filename.
@@ -233,12 +232,23 @@ integerized `tessdata_fast` model.
 
 ## Adding real data later
 
-Manually crop **complete text lines** and provide matching single-line UTF-8
-transcriptions. Retain small hooks, pulli and vowel marks with sufficient margin.
-Transcribe printed spelling, not modernized spelling; review uncertain lines.
+Label lines from a PDF with the Streamlit labeller:
+
+```bash
+python -m data_generation label    # or: streamlit run data_generation/label_pdf.py
+```
+
+It saves each line into `data/` as `l_<source>_p001_l002.png` + `.gt.txt`; the
+source id (letters, digits, hyphens) defaults to the PDF file name. Labeller
+settings are in `data_generation/labeling_config.json`.
+
+To add lines you already cropped elsewhere, manually crop **complete text lines**
+and provide matching single-line UTF-8 transcriptions. Retain small hooks, pulli
+and vowel marks with sufficient margin. Transcribe printed spelling, not
+modernized spelling; review uncertain lines.
 
 ```text
-real-book001/
+real-book002/
   p012_l003.png
   p012_l003.gt.txt
   p012_l004.tif
@@ -246,57 +256,53 @@ real-book001/
 ```
 
 Import one book/source at a time. The import directory is nonrecursive and supports
-`.png` or `.tif`, exactly one image for each `.gt.txt`.
+`.png` or `.tif`, exactly one image for each `.gt.txt`. Pairs are copied into
+`data/` as `l_book002_NAME.*`; pass `--overwrite` to replace existing ones.
 
 ```bash
-python -m train import-real \
-  --dataset runs/dataset01 --directory real-book001 \
-  --source-id book001 --split train
-python -m train import-real \
-  --dataset runs/dataset01 --directory real-book002 \
-  --source-id book002 --split val
-python -m train import-real \
-  --dataset runs/dataset01 --directory real-book003 \
-  --source-id book003 --split test
+python -m data_generation import-labels \
+  --directory real-book002 --source-id book002
 ```
 
-Keep every page of a real source in one split. Different books/printers in the
-test set give a more credible measurement. Source IDs, identical normalized
-transcriptions and identical image hashes cannot cross splits. Conservative
-duplicate-transcription checks can reject common repeated headings: remove those
-duplicates or keep them within a split rather than bypassing the check.
+There is no per-split import: `split` assigns labelled lines to train/val/test
+**per page**. A book can appear in several splits, but all lines of one page stay
+together, and identical normalized transcriptions or identical images never cross
+splits.
 
-Then train into a fresh output directory:
+Then re-split and train into a fresh output directory:
 
 ```bash
+python -m data_generation split --output artifacts/dataset02
 python -m train train \
-  --dataset runs/dataset01 --output runs/model02 \
-  --base runs/model01/tam_historical.traineddata --iterations 5000
+  --dataset artifacts/dataset02 --output artifacts/model02 \
+  --base artifacts/model01/tam_historical.traineddata --iterations 5000
 python -m train evaluate \
-  --dataset runs/dataset01 --model runs/model02/tam_historical.traineddata \
-  --output runs/metrics02
+  --dataset artifacts/dataset02 --model artifacts/model02/tam_historical.traineddata \
+  --output artifacts/metrics02
 ```
 
 The baseline for evaluation remains the original downloaded `tam` unless you
 explicitly override `--base`. Real and synthetic scores are reported separately.
-Do not edit imported files in place: their recorded hashes are validated.
+Do not edit split dataset files in place: their recorded hashes are validated.
+Correct the pair in `data/` and re-run `split` instead.
 
 ### Continuous labelling and fine-tuning
 
-`python -m train improve` runs the whole improvement cycle as one script: it copies
-the synthetic dataset, imports all current labels from `runs/labeled/dataset` (the
-Streamlit labeller output), fine-tunes from the previous iteration's model, and
-prints baseline (Tesseract) versus fine-tuned accuracy. It waits for new or edited
-labels, then repeats until the fine-tuned model beats Tesseract on the test split.
+`python -m train improve` runs the whole improvement cycle as one script: it
+watches the `l_*` labelled lines in `data/`, re-splits `data/` into
+`artifacts/improve/iter-NNN/dataset`, fine-tunes from the previous iteration's
+model, and prints baseline (Tesseract) versus fine-tuned accuracy. It waits for new
+or edited labels, then repeats until the fine-tuned model beats Tesseract on the
+test split. Real val/test lines come from the page-level split.
 
 ```bash
 python -m train improve --once                 # one iteration now
 python -m train improve --margin 0.02          # require +2pp character accuracy
-python -m train.improve --labels runs/labeled/dataset
+python -m train improve --data data
 ```
 
-Every iteration writes `runs/improve/iter-NNN/{dataset,model,evaluation}` and
-appends baseline/fine-tuned metrics to `runs/improve/accuracy_history.json`.
+Every iteration writes `artifacts/improve/iter-NNN/{dataset,model,evaluation}` and
+appends baseline/fine-tuned metrics to `artifacts/improve/accuracy_history.json`.
 Re-running resumes from the last exported model. See
 [train/README.md](train/README.md#improve-continuous-labelling--fine-tuning) for
 the full option list.
@@ -304,7 +310,7 @@ the full option list.
 Then promote the best iteration and point the labeller at it:
 
 ```bash
-python -m train promote        # -> runs/model/<best_model_name>/ + labeling_config.json
+python -m train promote        # -> artifacts/releases/<model_name>/ + data_generation/labeling_config.json
 ```
 
 It ranks iterations by character accuracy (or `--metric cer`), copies the winner
@@ -373,8 +379,8 @@ explicitly, print Unicode Tamil, and save UTF-8 output:
 
 ```bash
 python -m inference download
-image=$(ls runs/demo/dataset/test/*.png | head -n 1)
-python -m inference run --image "$image" --psm 7 --output runs/inference/demo-line.txt
+image=$(ls artifacts/dataset/test/*.png | head -n 1)
+python -m inference run --image "$image" --psm 7 --output artifacts/inference/demo-line.txt
 ```
 
 `download` is optional when you already have `models/approved-v1/tam_historical.traineddata`.
@@ -395,7 +401,7 @@ page-level pipeline separately.
 ## Tests
 
 ```bash
-python -m train setup
+python -m data_generation setup
 python -m unittest discover -s tests -v
 ```
 

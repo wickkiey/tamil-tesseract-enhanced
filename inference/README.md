@@ -120,7 +120,7 @@ text = recognize(
     image=Path(r"path/to/line001.png"),
     model=model,
     psm=7,
-    log=Path(r"runs/inference/python-api.log"),
+    log=Path(r"artifacts/inference/python-api.log"),
 )
 print(text)
 ```

@@ -19,10 +19,11 @@ import numpy as np
 import streamlit as st
 from PIL import Image
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
 
-from split_lines import extract_lines
-from ocr_confidence import tesseract_words
+from data_generation.label_helpers import extract_lines, tesseract_words
+from data_generation.split_dataset import label_stem, source_id as make_source_id, validate_source
 
 st.set_page_config(page_title="PDF line labeler", layout="wide")
 
@@ -47,7 +48,6 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-ROOT = Path(__file__).resolve().parent
 _TESS_CANDIDATES = [
     ROOT / "models/approved-v1/tam_historical.traineddata",
     ROOT / "assets/models/tam.traineddata",
@@ -55,14 +55,14 @@ _TESS_CANDIDATES = [
 DEFAULT_TESSERACT = next((p for p in _TESS_CANDIDATES if p.is_file()), _TESS_CANDIDATES[-1])
 EASYOCR_TAMIL_MISSING = "வஷஸஹாிீுூெேைொோௌ்"
 
-CONFIG_PATH = Path(os.environ.get("LABELING_CONFIG", str(ROOT / "labeling_config.json")))
+CONFIG_PATH = Path(os.environ.get("LABELING_CONFIG", str(Path(__file__).resolve().parent / "labeling_config.json")))
 DEFAULT_CONFIG = {
     "tesseract_models": {
         "tesseract": "assets/models/tam.traineddata",
-        "finetuned": "runs/default/model/tam_historical.traineddata",
+        "finetuned": "artifacts/model/tam_historical.traineddata",
     },
     "default_tesseract_model": "finetuned",
-    "output_dir": "runs/labeled/dataset",
+    "output_dir": "data",
 }
 
 
@@ -232,7 +232,8 @@ def extract_line(page: int, version: int, index: int, key: str, method: str,
     st.session_state["extract_error"] = ""
 
 
-def save_dataset(processed: dict, texts: dict, out_dir: Path) -> tuple[int, int]:
+def save_dataset(processed: dict, texts: dict, out_dir: Path, source: str) -> tuple[int, int]:
+    validate_source(source)
     out_dir.mkdir(parents=True, exist_ok=True)
     saved = skipped = 0
     for page in sorted(processed):
@@ -246,7 +247,7 @@ def save_dataset(processed: dict, texts: dict, out_dir: Path) -> tuple[int, int]
             if not text:
                 skipped += 1
                 continue
-            stem = f"p{page + 1:03d}_l{i + 1:03d}"
+            stem = label_stem(source, page + 1, i + 1)
             image.save(out_dir / f"{stem}.png", dpi=(300, 300))
             (out_dir / f"{stem}.gt.txt").write_text(text + "\n", encoding="utf-8", newline="\n")
             saved += 1
@@ -414,22 +415,29 @@ if ss.get("extract_error"):
 
 st.divider()
 st.subheader("Save")
-out_dir = st.text_input("Output folder (image + .gt.txt pairs)", value=CONFIG.get("output_dir", "runs/labeled/dataset"))
+out_dir = resolve_path(st.text_input("Data folder (l_<source>_pNNN_lNNN.png + .gt.txt)",
+                                     value=CONFIG.get("output_dir", "data")))
+source = st.text_input("Source ID (letters, digits, hyphens; one per book/PDF)",
+                       value=make_source_id(Path(uploaded.name).stem), key=f"source_{file_id}")
 
 processed_count = len(ss.processed)
 if processed_count:
     st.caption(f"{processed_count} page(s) processed in this session.")
     if st.button("Save labeled lines", type="primary"):
-        saved, skipped = save_dataset(ss.processed, ss.texts, Path(out_dir))
-        st.success(f"Saved {saved} line pair(s) to {Path(out_dir).resolve()}. Skipped {skipped} empty line(s).")
-        if saved and skipped:
-            st.warning("Lines with empty text are not saved; fill them in and save again to add them.")
+        try:
+            saved, skipped = save_dataset(ss.processed, ss.texts, out_dir, source)
+        except ValueError as exc:
+            st.error(str(exc))
+        else:
+            st.success(f"Saved {saved} line pair(s) to {out_dir.resolve()}. Skipped {skipped} empty line(s).")
+            if saved and skipped:
+                st.warning("Lines with empty text are not saved; fill them in and save again to add them.")
 else:
     st.caption("No pages processed yet.")
 
-with st.expander("How to load the saved folder into training"):
+with st.expander("How to train on the saved lines"):
     st.code(
-        "python -m train import-real --dataset runs/mixed-v1/dataset "
-        f"--directory {out_dir} --source-id book001 --split train",
+        "python -m data_generation split --overwrite   # data/ -> artifacts/dataset\n"
+        "python -m train train --dataset artifacts/dataset",
         language="powershell",
     )
