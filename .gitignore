@@ -18,3 +18,4 @@ models/**/*.lstm-*
 models/**/*.list
 models/**/*.log
 data/*
+models/
