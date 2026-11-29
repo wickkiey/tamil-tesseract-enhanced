@@ -1,7 +1,7 @@
 # Configuration for data generation, labelling and dataset splitting.
 #
 # Run any command with:   python -m data_generation <command> [--config path/to/other.toml]
-#   commands: setup | synthetic | label | import-labels | split
+#   commands: setup | synthetic | label | split
 # Command-line flags override the values below. Relative paths resolve against the repository root.
 
 [paths]
@@ -20,10 +20,6 @@ font_sizes = [40, 48, 56]          # a size is picked at random (seeded) for eac
 rotation_deg = 0.6                 # random rotation in [-x, +x] degrees
 blur_min = 0.1                     # Gaussian blur radius range
 blur_max = 0.45
-
-[import_labels]                    # copy existing NAME.png|tif + NAME.gt.txt pairs into data/ as l_*
-directory = ""
-source_id = ""                     # letters/digits/hyphens, e.g. book002
 
 [split]                            # data/ -> train/val/test dataset for `python -m train`
 output = "artifacts/dataset"       # created by `split`; pass it to `python -m train train --dataset`

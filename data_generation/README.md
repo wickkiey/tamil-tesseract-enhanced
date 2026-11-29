@@ -10,7 +10,6 @@ training dataset. Run every command from the repository root as
 | `setup` | Download OFL fonts and the `tam.traineddata` base model | `assets/` |
 | `synthetic` | Render shaped synthetic lines | `data/s_*.png` + `.gt.txt`, `data/meta/` |
 | `label` | Open the Streamlit PDF labeller | `data/l_<source>_pNNN_lNNN.png` + `.gt.txt` |
-| `import-labels` | Copy existing `NAME.png\|tif` + `NAME.gt.txt` pairs | `data/l_<source>_NAME.*` |
 | `split` | Build train/val/test for `python -m train` | `artifacts/dataset/` |
 
 ## The data folder
@@ -40,7 +39,6 @@ Settings are in [`config.toml`](config.toml); flags override them.
 | `[paths]` | `assets_dir`, `profiles`, `data_dir` |
 | `[synthetic]` | `corpus`, `lines`, `variants`, `seed`, `font_sizes` |
 | `[augment]` | `rotation_deg`, `blur_min`, `blur_max` |
-| `[import_labels]` | `directory`, `source_id` |
 | `[split]` | `output`, `val_ratio`, `test_ratio`, `seed`, `include` |
 
 ## Synthetic lines
@@ -67,17 +65,11 @@ python -m data_generation label
 ```
 
 Upload a scanned PDF, split each page into lines, transcribe them (optionally
-pre-filled by Tesseract, Ollama or EasyOCR), set a **Source ID** (defaults to the PDF
+pre-filled by Tesseract), set a **Source ID** (defaults to the PDF
 name; letters, digits and hyphens), and save. Lines are written straight into
 `data/` as `l_<source>_p<page>_l<line>`; saving again overwrites edited lines. OCR
 models and the output folder are configured in
 [`labeling_config.json`](labeling_config.json) (`LABELING_CONFIG` overrides its path).
-
-To bring in pairs labelled elsewhere:
-
-```bash
-python -m data_generation import-labels --directory path/to/book002 --source-id book002
-```
 
 ## Splitting for training
 
@@ -110,4 +102,4 @@ dataset. Use `--overwrite` to rebuild an existing split dataset.
 | `synthetic.py`, `profiles.json` | `synthetic`: corpus, font profiles/rendering, `s_*` generation |
 | `label_pdf.py`, `labeling_config.json` | `label`: the Streamlit labeller |
 | `label_helpers.py` | Labeller helpers: page→line splitting and Tesseract word confidence |
-| `split_dataset.py` | `l_*` naming, `import-labels`, `split`, and the dataset manifest used by `train` |
+| `split_dataset.py` | `l_*` naming, `split`, and the dataset manifest used by `train` |

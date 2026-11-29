@@ -9,7 +9,7 @@ import sys
 import zipfile
 
 from .common import PACKAGE_DIR, DEFAULT_CONFIG, Config, setup
-from .split_dataset import KINDS, Sample, import_labels, split_dataset
+from .split_dataset import KINDS, Sample, split_dataset
 from .synthetic import generate
 
 
@@ -31,11 +31,6 @@ def parser() -> argparse.ArgumentParser:
     syn.add_argument("--seed", type=int)
     syn.add_argument("--overwrite", action="store_true", help="Replace existing s_* files (l_* files are kept)")
     sub.add_parser("label", help="Open the Streamlit PDF labeller (saves l_* files into data/)")
-    imp = sub.add_parser("import-labels", help="Copy external NAME.png|tif + NAME.gt.txt pairs into data/ as l_*")
-    imp.add_argument("--directory", type=Path)
-    imp.add_argument("--source-id", help="Letters, digits and hyphens, e.g. book002")
-    imp.add_argument("--data", type=Path)
-    imp.add_argument("--overwrite", action="store_true")
     spl = sub.add_parser("split", help="Build the train/val/test dataset that `python -m train` consumes")
     spl.add_argument("--data", type=Path)
     spl.add_argument("--output", type=Path, help="Dataset folder to create (default: [split] output)")
@@ -83,11 +78,6 @@ def main(argv: list[str] | None = None) -> int:
                      overwrite=args.overwrite)
         elif args.command == "label":
             return subprocess.call([sys.executable, "-m", "streamlit", "run", str(PACKAGE_DIR / "label_pdf.py")])
-        elif args.command == "import-labels":
-            import_labels(cfg.path("import_labels", "directory", args.directory),
-                          cfg.path("paths", "data_dir", args.data),
-                          cfg.get("import_labels", "source_id", args.source_id),
-                          overwrite=args.overwrite)
         elif args.command == "split":
             split_with_config(cfg, args.output, args.data, args.val_ratio, args.test_ratio, args.seed,
                               args.include, args.overwrite)

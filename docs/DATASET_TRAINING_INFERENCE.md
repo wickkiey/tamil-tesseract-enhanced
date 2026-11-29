@@ -9,7 +9,7 @@ Adjust absolute paths if you move the project.
 
 | Artifact | Purpose |
 |---|---|
-| [data_generation](../data_generation) | Setup, synthetic lines, PDF labeller, label import and split; [config.toml](../data_generation/config.toml) |
+| [data_generation](../data_generation) | Setup, synthetic lines, PDF labeller and split; [config.toml](../data_generation/config.toml) |
 | [train](../train) | Training package (train, evaluate, improve, promote, run) and [config.toml](../train/config.toml) |
 | [inference/](../inference/) | Download the pinned model and run it on a new image |
 | [profiles.json](../data_generation/profiles.json) | Fonts, OpenType features and typography categories |
@@ -111,7 +111,7 @@ Rules:
 7. Keep all hooks, pulli and vowel marks inside the crop, with a small margin.
 8. Exclude illegible lines until a qualified reviewer can label them reliably.
 
-The importer and `split` validate files and hashes, but cannot determine whether a
+The `split` stage validates files and hashes, but cannot determine whether a
 human transcription is linguistically correct. Arrange a second review for historical
 forms. Training generates whole-line `.box` and `.lstmf` files automatically.
 
@@ -240,36 +240,9 @@ Each labelled line is saved into `data/` as `l_<source>_p001_l002.png` +
 defaults to the PDF file name. Labeller settings, including the Tesseract models
 it offers and `output_dir` (`data`), are in `data_generation/labeling_config.json`.
 
-### B. Import existing line pairs
+### B. Re-split
 
-Prepare one nonrecursive import folder per real book:
-
-```text
-assets/real/book002/
-  p012_l003.png
-  p012_l003.gt.txt
-  p012_l004.tif
-  p012_l004.gt.txt
-```
-
-The importer supports lowercase `.png` or `.tif`, exactly one image per label.
-Do not place both image formats with the same basename. Full-page segmentation
-and PDF conversion outside the labeller are preparation tasks, not automated by
-this pipeline.
-
-```bash
-python -m data_generation import-labels \
-  --directory assets/real/book002 --source-id book002
-```
-
-Pairs are copied into `data/` as `l_book002_NAME.png|tif` + `.gt.txt`. Existing
-files with the same name are rejected unless you pass `--overwrite`. New pages of
-`book002` can later be imported from another folder; reuse the same source ID and
-unique page/line basenames.
-
-### C. Re-split
-
-There is no per-split import. Run `python -m data_generation split` again; it
+Run `python -m data_generation split` again; it
 assigns labelled lines **per page**, so a book can appear in several splits but a
 page never does. Duplicate normalized text or identical image bytes always share a
 split, even when source names differ.
@@ -572,7 +545,7 @@ can interpret CRLF's CR as part of a filename. Avoid hand-rewriting those lists.
 1. Inspect prediction errors and identify missing typography/document families.
 2. Prepare reviewed real lines or correctly shaped synthetic coverage.
 3. Version the dataset; keep split seed/ratios fixed so existing groups and test pages stay put.
-4. Generate/label/import and split through the CLI so manifests and hashes stay consistent.
+4. Generate or label lines and split through the CLI so manifests and hashes stay consistent.
 5. Train into a new model directory.
 6. Compare original, previous and candidate models on validation.
 7. Freeze the candidate, then evaluate on the untouched real test benchmark.

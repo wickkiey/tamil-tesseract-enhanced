@@ -1,4 +1,4 @@
-"""Labelled l_* line naming/import, and building a train/val/test training dataset from the flat ``data/`` folder of s_* and l_* line pairs.
+"""Labelled l_* line naming and building a train/val/test dataset from s_* and l_* line pairs.
 
 The output is the format ``python -m train`` consumes: ``<output>/<split>/<name>.png|.gt.txt``
 plus ``manifest.json``. Splits are leakage-safe and stable as the data folder grows:
@@ -20,8 +20,6 @@ import math
 from pathlib import Path
 import re
 import shutil
-
-from PIL import Image
 
 from .common import (DIAGNOSTICS, LABELLED_PREFIX, SPLITS, SYNTHETIC_PREFIX, digest, image_for,
                      normalized, write_json)
@@ -56,32 +54,6 @@ def parse_label_stem(stem: str) -> tuple[str, str]:
     source, rest = match.groups()
     page = _PAGE.match(rest)
     return source, f"{source}_{page.group(1) if page else rest}"
-
-
-def import_labels(directory: Path, data_dir: Path, source: str, overwrite: bool = False) -> int:
-    """Copy external NAME.png|tif + NAME.gt.txt pairs into ``data_dir`` as ``l_<source>_NAME``."""
-    validate_source(source)
-    if not directory.is_dir():
-        raise FileNotFoundError(f"Labels directory missing: {directory}")
-    pairs: list[tuple[Path, Path, str]] = []
-    for gt in sorted(directory.glob("*.gt.txt")):
-        image = image_for(gt)
-        text = normalized(gt.read_text(encoding="utf-8-sig"))
-        with Image.open(image) as handle:
-            handle.verify()
-        name = re.sub(r"[^A-Za-z0-9_-]+", "-", gt.name.removesuffix(".gt.txt"))
-        dest = data_dir / f"{LABELLED_PREFIX}{source}_{name}"
-        if not overwrite and (dest.with_suffix(".gt.txt").exists() or dest.with_suffix(image.suffix).exists()):
-            raise ValueError(f"{dest.name} already exists in {data_dir}; pass --overwrite to replace it.")
-        pairs.append((image, dest, text))
-    if not pairs:
-        raise ValueError(f"No *.gt.txt pairs found in {directory}")
-    data_dir.mkdir(parents=True, exist_ok=True)
-    for image, dest, text in pairs:
-        shutil.copyfile(image, dest.with_suffix(image.suffix))
-        dest.with_suffix(".gt.txt").write_text(text + "\n", encoding="utf-8", newline="\n")
-    print(f"Imported {len(pairs)} labelled lines into {data_dir} as {LABELLED_PREFIX}{source}_*.")
-    return len(pairs)
 
 
 KINDS = ("synthetic", "labelled")

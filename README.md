@@ -11,7 +11,7 @@ versus fine-tuned accuracy on an untouched test set.
 
 Data code is in [`data_generation/`](data_generation/) (config
 [`data_generation/config.toml`](data_generation/config.toml)): asset setup,
-synthetic lines, the PDF labeller, label import and the train/val/test split.
+synthetic lines, the PDF labeller and the train/val/test split.
 Training code is in [`train/`](train/), with one module per stage and a single
 config file, [`train/config.toml`](train/config.toml). **See
 [train/README.md](train/README.md)** for a short run section for each stage.
@@ -242,29 +242,7 @@ It saves each line into `data/` as `l_<source>_p001_l002.png` + `.gt.txt`; the
 source id (letters, digits, hyphens) defaults to the PDF file name. Labeller
 settings are in `data_generation/labeling_config.json`.
 
-To add lines you already cropped elsewhere, manually crop **complete text lines**
-and provide matching single-line UTF-8 transcriptions. Retain small hooks, pulli
-and vowel marks with sufficient margin. Transcribe printed spelling, not
-modernized spelling; review uncertain lines.
-
-```text
-real-book002/
-  p012_l003.png
-  p012_l003.gt.txt
-  p012_l004.tif
-  p012_l004.gt.txt
-```
-
-Import one book/source at a time. The import directory is nonrecursive and supports
-`.png` or `.tif`, exactly one image for each `.gt.txt`. Pairs are copied into
-`data/` as `l_book002_NAME.*`; pass `--overwrite` to replace existing ones.
-
-```bash
-python -m data_generation import-labels \
-  --directory real-book002 --source-id book002
-```
-
-There is no per-split import: `split` assigns labelled lines to train/val/test
+`split` assigns labelled lines to train/val/test
 **per page**. A book can appear in several splits, but all lines of one page stay
 together, and identical normalized transcriptions or identical images never cross
 splits.
@@ -406,7 +384,7 @@ python -m unittest discover -s tests -v
 ```
 
 Tests cover Tamil metrics, normalization, empty predictions, subprocess failures,
-split leakage, imports, deterministic generation, and **actual pixel changes for
+split leakage, deterministic generation, and **actual pixel changes for
 all seven key Korkai ai/nedil clusters**. Font integration tests are skipped if
 assets have not been downloaded.
 

@@ -216,22 +216,6 @@ class SplitDatasetTests(unittest.TestCase):
                 dataset.split_dataset(data, output)
             self.assertEqual(len(dataset.split_dataset(data, output, overwrite=True)), 100)
 
-    def test_import_labels_prefixes_and_protects_existing(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            incoming = root / "incoming"
-            write_line(incoming, "p001_l001", " மாலை ")
-            data = root / "data"
-            self.assertEqual(dataset.import_labels(incoming, data, "book2"), 1)
-            self.assertEqual((data / "l_book2_p001_l001.gt.txt").read_text(encoding="utf-8"), "மாலை\n")
-            self.assertTrue((data / "l_book2_p001_l001.png").is_file())
-            self.assertEqual(dataset.parse_label_stem("l_book2_p001_l001"), ("book2", "book2_p001"))
-            with self.assertRaisesRegex(ValueError, "already exists"):
-                dataset.import_labels(incoming, data, "book2")
-            with self.assertRaisesRegex(ValueError, "Invalid source"):
-                dataset.import_labels(incoming, data, "bad_source")
-
-
 @unittest.skipUnless((common.ROOT / "assets" / "fonts" / "Korkai-Regular.ttf").is_file(),
                      "Run setup to enable real font tests")
 class ShapingTests(unittest.TestCase):

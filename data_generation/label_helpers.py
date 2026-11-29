@@ -199,7 +199,7 @@ def main() -> None:
     parser.add_argument("--min-gap", type=int, default=0, help="Merge rows separated by <= this many pixels")
     parser.add_argument("--min-height", type=int, default=10, help="Discard bands shorter than this")
     parser.add_argument("--padding", type=int, default=4, help="Pixels of margin around each crop")
-    parser.add_argument("--save-gt", action="store_true", help="Also write empty .gt.txt stubs to fill in and import-labels")
+    parser.add_argument("--save-gt", action="store_true", help="Also write empty .gt.txt stubs to fill in")
     parser.add_argument("--invert", action="store_true", help="Treat light text on dark background as ink")
     args = parser.parse_args()
 
