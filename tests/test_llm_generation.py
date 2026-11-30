@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-import fitz
+import pymupdf
 from PIL import Image
 
 from data_generation import split_dataset
@@ -72,7 +72,7 @@ class LlmGenerationTests(unittest.TestCase):
             root = Path(directory)
             pdf_folder = root / "pdfs"
             pdf_folder.mkdir()
-            document = fitz.open()
+            document = pymupdf.open()
             for _ in range(2):
                 page = document.new_page(width=200, height=100)
                 page.insert_text((10, 30), "First line", fontsize=18)
@@ -106,6 +106,34 @@ class LlmGenerationTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     generate_dataset(client, "vision", root, root / "output")
             self.assertFalse((root / "output").exists())
+
+    def test_start_page_applies_to_every_pdf_and_preserves_page_numbers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pdf_folder = root / "pdfs"
+            pdf_folder.mkdir()
+            for name in ("first.pdf", "second.pdf"):
+                document = pymupdf.open()
+                for page_number in range(1, 4):
+                    page = document.new_page(width=200, height=100)
+                    page.insert_text((10, 30), f"Page {page_number}", fontsize=18)
+                document.save(pdf_folder / name)
+                document.close()
+            lines = list(pdf_lines(pdf_folder, dpi=72, start_page=2))
+            self.assertEqual(len(lines), 4)
+            self.assertTrue(all("_p002_" in line.stem or "_p003_" in line.stem for line in lines))
+            output = root / "output"
+            generate_dataset(responding_client(), "vision", pdf_folder, output, dpi=72, start_page=2)
+            self.assertEqual(len(list(output.glob("*_p002_*.gt.txt"))), 2)
+            self.assertEqual(len(list(output.glob("*_p003_*.gt.txt"))), 2)
+            self.assertFalse(list(output.glob("*_p001_*.gt.txt")))
+            for invalid in (0, -1, 1.5):
+                with self.subTest(start_page=invalid):
+                    with self.assertRaisesRegex(ValueError, "start_page"):
+                        list(pdf_lines(pdf_folder, start_page=invalid))
+            with patch("builtins.print") as log:
+                self.assertEqual(list(pdf_lines(pdf_folder, start_page=4)), [])
+                self.assertEqual(sum("out of range" in str(call) for call in log.call_args_list), 2)
 
     def test_llm_pairs_split_by_page(self):
         with tempfile.TemporaryDirectory() as directory:

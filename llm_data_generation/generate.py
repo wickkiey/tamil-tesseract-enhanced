@@ -10,7 +10,7 @@ import json
 from pathlib import Path
 from typing import Iterator
 
-import fitz
+import pymupdf
 from openai import OpenAI
 from PIL import Image
 
@@ -25,12 +25,14 @@ class Line:
     image: Image.Image
 
 
-def pdf_lines(folder: Path, dpi: int = 300) -> Iterator[Line]:
-    """Yield grayscale line crops, named by PDF content, page and line."""
+def pdf_lines(folder: Path, dpi: int = 300, start_page: int = 1) -> Iterator[Line]:
+    """Yield grayscale line crops starting at the given 1-based page of each PDF."""
     if not folder.is_dir():
         raise FileNotFoundError(f"PDF folder not found: {folder}")
     if dpi <= 0:
         raise ValueError("dpi must be positive")
+    if not isinstance(start_page, int) or isinstance(start_page, bool) or start_page < 1:
+        raise ValueError("start_page must be a positive whole number")
     pdfs = sorted(path for path in folder.rglob("*") if path.is_file() and path.suffix.lower() == ".pdf")
     if not pdfs:
         raise ValueError(f"No PDF files found in {folder}")
@@ -38,9 +40,13 @@ def pdf_lines(folder: Path, dpi: int = 300) -> Iterator[Line]:
         pdf_hash = hashlib.sha256(path.read_bytes()).hexdigest()[:12]
         source = f"{source_id(path.stem)[:40]}-{pdf_hash}-{dpi}dpi"
         print(f"Reading {path}")
-        with fitz.open(path) as document:
-            for page_index, page in enumerate(document):
-                pix = page.get_pixmap(dpi=dpi, colorspace=fitz.csRGB, alpha=False)
+        with pymupdf.open(path) as document:
+            if start_page > len(document):
+                print(f"Warning: {path} has {len(document)} pages; start page {start_page} is out of range")
+                continue
+            for page_index in range(start_page - 1, len(document)):
+                page = document[page_index]
+                pix = page.get_pixmap(dpi=dpi, colorspace=pymupdf.csRGB, alpha=False)
                 page_image = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
                 crops = extract_lines(page_image)
                 if not crops:
@@ -72,7 +78,7 @@ def transcribe(client: OpenAI, model: str, lines: list[Line]) -> dict[str, str]:
             {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{encoded}"}},
         ])
     response = client.chat.completions.create(
-        model=model, messages=[{"role": "user", "content": content}], temperature=0
+        model=model, messages=[{"role": "user", "content": content}], temperature=1
     )
     usage = response.usage
     if usage is None:
@@ -132,14 +138,14 @@ def save_batch(lines: list[Line], texts: dict[str, str], output: Path, dpi: int 
 
 
 def generate_dataset(client: OpenAI, model: str, pdf_folder: Path, output: Path,
-                     batch_size: int = 4, dpi: int = 300) -> None:
+                     batch_size: int = 4, dpi: int = 300, start_page: int = 1) -> None:
     """Transcribe new crops in batches and skip existing complete pairs."""
     if batch_size < 1:
         raise ValueError("batch_size must be at least 1")
     batch: list[Line] = []
     seen: set[str] = set()
     saved = skipped = 0
-    for line in pdf_lines(pdf_folder, dpi):
+    for line in pdf_lines(pdf_folder, dpi, start_page):
         if line.stem in seen:
             skipped += 1
             continue

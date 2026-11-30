@@ -22,3 +22,5 @@ models/
 
 # LLM-generated line images and transcriptions can contain private PDF content.
 llm_dataset/
+input_pdfs/
+llm_data_generation/.env
