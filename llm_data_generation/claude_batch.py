@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 from pathlib import Path
 import re
+import tempfile
 
 import requests
+from PIL import Image, ImageOps
 
 from data_generation.common import normalized, write_json
 from llm_data_generation.generate import pdf_lines
@@ -19,6 +22,15 @@ PROMPT = (
     "Transcribe this Tamil line exactly as printed. Preserve punctuation and spacing. "
     "Return only the transcription on a single line, without commentary. Do not invent missing text."
 )
+
+
+def available_run_dir(run_dir: Path) -> Path:
+    """Keep existing runs intact by choosing a new directory when one is in use."""
+    if not run_dir.exists() or (run_dir.is_dir() and not any(run_dir.iterdir())):
+        return run_dir
+    if not run_dir.is_dir():
+        raise NotADirectoryError(f"Run path is not a directory: {run_dir}")
+    return Path(tempfile.mkdtemp(prefix=f"{run_dir.name}_", dir=run_dir.parent))
 
 
 def prepare_images(pdf_folder: Path, run_dir: Path, dpi: int = 300, start_page: int = 1,
@@ -64,8 +76,30 @@ def _headers(api_key: str, workspace_id: str | None = None) -> dict[str, str]:
     return headers
 
 
+def _validate_image_options(max_dimension: int | None, padding: int) -> None:
+    if not isinstance(padding, int) or isinstance(padding, bool) or padding < 0:
+        raise ValueError("padding must be a nonnegative whole number")
+    if max_dimension is not None and (
+        not isinstance(max_dimension, int) or isinstance(max_dimension, bool)
+        or max_dimension <= 2 * padding
+    ):
+        raise ValueError("max_dimension must be a whole number larger than twice the padding")
+
+
+def claude_image(path: Path, max_dimension: int | None, padding: int) -> Image.Image:
+    """Prepare a separate, proportionally resized image with a white border."""
+    _validate_image_options(max_dimension, padding)
+    with Image.open(path) as source:
+        image = source.convert("L")
+    if max_dimension is not None:
+        inner = max_dimension - 2 * padding
+        image.thumbnail((inner, inner), Image.Resampling.LANCZOS)
+    return ImageOps.expand(image, border=padding, fill="white")
+
+
 def submit_batch(run_dir: Path, api_key: str, model: str, max_tokens: int = 1024,
-                 workspace_id: str | None = None) -> str:
+                 workspace_id: str | None = None, image_max_dimension: int | None = None,
+                 image_padding: int = 0) -> str:
     """Submit one request per image, recording the mapping before the billable call."""
     manifest_path = run_dir / "batch.json"
     if manifest_path.exists():
@@ -73,6 +107,7 @@ def submit_batch(run_dir: Path, api_key: str, model: str, max_tokens: int = 1024
     headers = _headers(api_key, workspace_id)
     if not model or max_tokens < 1:
         raise ValueError("model and positive max_tokens are required")
+    _validate_image_options(image_max_dimension, image_padding)
     images = sorted((run_dir / "images").glob("llm_*.png"))
     if not images:
         raise ValueError("No prepared images found")
@@ -85,6 +120,12 @@ def submit_batch(run_dir: Path, api_key: str, model: str, max_tokens: int = 1024
         data = image.read_bytes()
         identifier = f"line_{index:06d}"
         items[identifier] = {"stem": image.stem, "sha256": hashlib.sha256(data).hexdigest()}
+        if image_max_dimension is not None or image_padding != 0:
+            prepared = claude_image(image, image_max_dimension, image_padding)
+            buffer = io.BytesIO()
+            prepared.save(buffer, format="PNG")
+            data = buffer.getvalue()
+            items[identifier]["claude_sha256"] = hashlib.sha256(data).hexdigest()
         encoded = base64.b64encode(data).decode("ascii")
         estimated_bytes += len(encoded) + 1024
         if estimated_bytes > 250_000_000:
@@ -106,14 +147,17 @@ def submit_batch(run_dir: Path, api_key: str, model: str, max_tokens: int = 1024
     if len(payload) > 256_000_000:
         raise ValueError("Batch exceeds the API's 256 MB request limit")
     # A failed or interrupted POST may still have created a billable batch.
-    write_json(manifest_path, {"batch_id": None, "model": model, "items": items})
+    manifest = {"batch_id": None, "model": model, "items": items,
+                "image_preprocessing": {"max_dimension": image_max_dimension, "padding": image_padding}}
+    write_json(manifest_path, manifest)
     response = requests.post(API_URL, headers={**headers, "content-type": "application/json"},
                              data=payload, timeout=120)
     response.raise_for_status()
     batch_id = response.json()["id"]
     if not isinstance(batch_id, str) or not re.fullmatch(r"msgbatch_[A-Za-z0-9_-]+", batch_id):
         raise ValueError("Invalid batch ID in Claude response; check the Claude Console")
-    write_json(manifest_path, {"batch_id": batch_id, "model": model, "items": items})
+    manifest["batch_id"] = batch_id
+    write_json(manifest_path, manifest)
     return batch_id
 
 
@@ -148,6 +192,25 @@ def download_results(run_dir: Path, api_key: str, workspace_id: str | None = Non
                 handle.write(chunk)
     temporary.replace(destination)
     return destination
+
+
+def token_usage(results_path: Path) -> tuple[int, int, int, int]:
+    """Total reported non-cached input and output tokens, including rejected transcriptions."""
+    input_tokens = output_tokens = reported = missing = 0
+    with results_path.open(encoding="utf-8") as handle:
+        for line in handle:
+            result = json.loads(line)["result"]
+            usage = result.get("message", {}).get("usage", {})
+            input_count = usage.get("input_tokens")
+            output_count = usage.get("output_tokens")
+            if (not isinstance(input_count, int) or isinstance(input_count, bool) or input_count < 0
+                    or not isinstance(output_count, int) or isinstance(output_count, bool) or output_count < 0):
+                missing += 1
+                continue
+            input_tokens += input_count
+            output_tokens += output_count
+            reported += 1
+    return input_tokens, output_tokens, reported, missing
 
 
 def import_results(run_dir: Path, output: Path) -> tuple[int, list[str]]:

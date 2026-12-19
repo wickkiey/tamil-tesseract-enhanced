@@ -1,3 +1,5 @@
+import base64
+import io
 import json
 from pathlib import Path
 import tempfile
@@ -10,7 +12,8 @@ import requests
 
 from data_generation.split_dataset import discover
 from llm_data_generation.claude_batch import (
-    batch_status, download_results, import_results, prepare_images, submit_batch,
+    available_run_dir, batch_status, claude_image, download_results, import_results, prepare_images, submit_batch,
+    token_usage,
 )
 from llm_data_generation.generate import Line
 
@@ -155,6 +158,56 @@ class ClaudeBatchTests(unittest.TestCase):
         with patch("llm_data_generation.claude_batch.pdf_lines", return_value=iter([line])):
             with self.assertRaisesRegex(FileExistsError, "Incomplete pair"):
                 prepare_images(self.pdfs, self.root / "incomplete", output=self.output)
+
+    def test_existing_run_gets_new_directory_without_changing_original(self):
+        original_images = {path.name: path.read_bytes() for path in (self.run / "images").glob("*.png")}
+        new_run = available_run_dir(self.run)
+        self.assertNotEqual(new_run, self.run)
+        self.assertEqual(new_run.parent, self.run.parent)
+        self.assertEqual(prepare_images(self.pdfs, new_run, dpi=72, max_images=1), 1)
+        self.assertEqual({path.name: path.read_bytes() for path in (self.run / "images").glob("*.png")},
+                         original_images)
+        another_run = available_run_dir(self.run)
+        self.assertNotEqual(new_run, another_run)
+
+    def test_sent_image_is_resized_and_padded_without_changing_training_crop(self):
+        image_path = sorted((self.run / "images").glob("*.png"))[0]
+        Image.new("L", (400, 40), 0).save(image_path)
+        original = image_path.read_bytes()
+        preview = claude_image(image_path, max_dimension=200, padding=10)
+        self.assertEqual(preview.size, (200, 38))
+        self.assertEqual(preview.getpixel((0, 0)), 255)
+        self.assertEqual(preview.getpixel((10, 10)), 0)
+        response = Mock()
+        response.json.return_value = {"id": "msgbatch_test"}
+        with patch("llm_data_generation.claude_batch.requests.post", return_value=response) as post:
+            submit_batch(self.run, "secret", "claude-test", image_max_dimension=200, image_padding=10)
+        request = json.loads(post.call_args.kwargs["data"])
+        encoded = request["requests"][0]["params"]["messages"][0]["content"][0]["source"]["data"]
+        with Image.open(io.BytesIO(base64.b64decode(encoded))) as sent:
+            self.assertEqual(sent.size, preview.size)
+            self.assertEqual(sent.tobytes(), preview.tobytes())
+        self.assertEqual(image_path.read_bytes(), original)
+        self.write_results([self.success("line_000000", "first"), self.success("line_000001", "second")])
+        self.assertEqual(import_results(self.run, self.output), (2, []))
+        self.assertEqual((self.output / image_path.name).read_bytes(), original)
+
+    def test_small_images_are_not_enlarged_and_invalid_options_are_rejected(self):
+        path = sorted((self.run / "images").glob("*.png"))[0]
+        Image.new("L", (30, 10), 0).save(path)
+        self.assertEqual(claude_image(path, 200, 10).size, (50, 30))
+        for maximum, padding in [(20, 10), (200, -1), (200, 1.5), (True, 0)]:
+            with self.subTest(maximum=maximum, padding=padding):
+                with self.assertRaises(ValueError):
+                    claude_image(path, maximum, padding)
+
+    def test_usage_includes_invalid_responses_and_reports_missing_usage(self):
+        first = self.success("line_000000", "first")
+        first["result"]["message"]["usage"] = {"input_tokens": 120, "output_tokens": 30}
+        second = self.success("line_000001", "unfinished", stop="max_tokens")
+        second["result"]["message"]["usage"] = {"input_tokens": 20, "output_tokens": 50}
+        self.write_results([first, second, {"custom_id": "extra", "result": {"type": "errored"}}])
+        self.assertEqual(token_usage(self.run / "results.jsonl"), (140, 80, 2, 1))
 
 
 if __name__ == "__main__":
