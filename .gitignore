@@ -5,6 +5,9 @@ runs/
 artifacts/
 *.egg-info/
 
+# VS Code launch configurations are local to each workspace.
+**/.vscode/launch.json
+
 # Synthetic lines are reproducible with `python -m data_generation synthetic`;
 # hand-labelled l_* lines in data/ are kept visible to git.
 data/s_*
