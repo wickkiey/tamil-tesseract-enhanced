@@ -88,6 +88,24 @@ class MetricsTests(unittest.TestCase):
                 common.run_tool(["ocr"])
 
 
+class CheckpointPruneTests(unittest.TestCase):
+    def test_keeps_best_five_renamed_by_rank_and_deletes_rest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            ranked = []
+            for rank in range(7):
+                path = output / f"m_{rank}.checkpoint"
+                path.write_text(str(rank))
+                ranked.append((float(rank), path))
+            kept = training.keep_best_checkpoints(ranked, output, "m")
+            self.assertEqual([score for score, _ in kept], [0.0, 1.0, 2.0, 3.0, 4.0])
+            self.assertEqual((output / "m_checkpoint").read_text(), "0")
+            self.assertEqual([p.name for _, p in kept],
+                             ["m_checkpoint", "m_1", "m_2", "m_3", "m_4"])
+            self.assertEqual(sorted(p.name for p in output.iterdir()),
+                             sorted(p.name for _, p in kept))
+
+
 class DatasetTests(unittest.TestCase):
     def sample(self, root, identifier, text, split, source):
         image = root / (identifier + ".png")

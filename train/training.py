@@ -15,6 +15,26 @@ from data_generation.split_dataset import load_manifest
 from .common import SPLITS, TRAIN_DIR, digest, normalized, run_tool, tool, write_json
 
 DEFAULT_LSTM_CONFIG = TRAIN_DIR / "lstm.train"
+KEEP_CHECKPOINTS = 5
+
+
+def keep_best_checkpoints(ranked: list[tuple[float, Path]], output: Path, name: str) -> list[tuple[float, Path]]:
+    """Delete all but the best KEEP_CHECKPOINTS; best becomes <name>_checkpoint, others <name>_1, _2, ..."""
+    for _, path in ranked[KEEP_CHECKPOINTS:]:
+        path.unlink()
+    kept = ranked[:KEEP_CHECKPOINTS]
+    # Move to temporary names first so renames cannot collide with each other.
+    temps = []
+    for index, (_, path) in enumerate(kept):
+        temp = output / f".rank_{index}.tmp"
+        path.rename(temp)
+        temps.append(temp)
+    targets = [output / f"{name}_checkpoint"] + [output / f"{name}_{rank}" for rank in range(1, KEEP_CHECKPOINTS)]
+    final = []
+    for (score, _), temp, target in zip(kept, temps, targets):
+        temp.rename(target)
+        final.append((score, target))
+    return final
 
 
 def line_box(text: str, width: int, height: int) -> str:
@@ -101,13 +121,16 @@ def train(dataset: Path, output: Path, base: Path, name: str, iterations: int,
         if match is None:
             raise RuntimeError(f"Could not parse validation score for {candidate}:\n{result}")
         scores.append((float(match.group(1)), candidate))
-    score, checkpoint = min(scores, key=lambda item: (item[0], str(item[1])))
+    ranked = sorted(scores, key=lambda item: (item[0], str(item[1])))
+    score, checkpoint = ranked[0]
     print(f"Selected checkpoint by validation BCER: {score:.3f}% (not test accuracy)")
     model = output / f"{name}.traineddata"
     run_tool([trainer, "--stop_training", "--continue_from", str(checkpoint),
               "--traineddata", str(base.resolve()), "--model_output", str(model.resolve())], log)
     if not model.is_file() or not model.stat().st_size:
         raise RuntimeError("Training did not export a runtime model.")
+    kept = keep_best_checkpoints(ranked, output, name)
+    score, checkpoint = kept[0]
     write_json(output / "training.json", {"base": str(base.resolve()), "base_sha256": digest(base.read_bytes()),
                                         "dataset": str(dataset.resolve()), "model": str(model.resolve()),
                                         "manifest_sha256": digest((dataset / "manifest.json").read_bytes()),
@@ -117,7 +140,7 @@ def train(dataset: Path, output: Path, base: Path, name: str, iterations: int,
                                         "selection": "Minimum lstmeval BCER on validation lines; ties use filename",
                                         "selected_checkpoint": str(checkpoint.resolve()),
                                         "validation_bcer_percent": score,
-                                        "checkpoint_scores": {str(p): v for v, p in scores},
+                                        "checkpoint_scores": {str(p.resolve()): v for v, p in kept},
                                         "test_used_for_training": False})
     print(f"Model exported: {model}")
     return model

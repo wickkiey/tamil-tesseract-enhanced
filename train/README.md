@@ -74,7 +74,9 @@ Training and evaluation also need **Tesseract 5 with the training tools**
 
 Fine-tunes `base_model` with `lstmtraining` on the train split, checks every
 checkpoint on the validation split, keeps the one with the lowest validation
-character error rate, and exports `<model_name>.traineddata`. The test split is never
+character error rate, and exports `<model_name>.traineddata`. The best five
+checkpoints are kept in the output folder: the best as `<model_name>_checkpoint`,
+the next ones as `<model_name>_1` to `<model_name>_4`; the rest are deleted. The test split is never
 used for training.
 
 ```bash
