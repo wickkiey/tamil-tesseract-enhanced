@@ -14,7 +14,14 @@ import requests
 from PIL import Image, ImageOps
 
 from data_generation.common import normalized, write_json
-from llm_data_generation.generate import pdf_lines
+import pymupdf
+from openai import OpenAI
+from PIL import Image
+
+from data_generation.common import normalized
+from data_generation.label_helpers import extract_lines
+from data_generation.split_dataset import source_id
+
 
 
 API_URL = "https://api.anthropic.com/v1/messages/batches"
@@ -22,6 +29,35 @@ PROMPT = (
     "Transcribe this Tamil line exactly as printed. Preserve punctuation and spacing. "
     "Return only the transcription on a single line, without commentary. Do not invent missing text."
 )
+
+def pdf_lines(folder: Path, dpi: int = 300, start_page: int = 1) -> Iterator[Line]:
+    """Yield grayscale line crops starting at the given 1-based page of each PDF."""
+    if not folder.is_dir():
+        raise FileNotFoundError(f"PDF folder not found: {folder}")
+    if dpi <= 0:
+        raise ValueError("dpi must be positive")
+    if not isinstance(start_page, int) or isinstance(start_page, bool) or start_page < 1:
+        raise ValueError("start_page must be a positive whole number")
+    pdfs = sorted(path for path in folder.rglob("*") if path.is_file() and path.suffix.lower() == ".pdf")
+    if not pdfs:
+        raise ValueError(f"No PDF files found in {folder}")
+    for path in pdfs:
+        pdf_hash = hashlib.sha256(path.read_bytes()).hexdigest()[:12]
+        source = f"{source_id(path.stem)[:40]}-{pdf_hash}-{dpi}dpi"
+        print(f"Reading {path}")
+        with pymupdf.open(path) as document:
+            if start_page > len(document):
+                print(f"Warning: {path} has {len(document)} pages; start page {start_page} is out of range")
+                continue
+            for page_index in range(start_page - 1, len(document)):
+                page = document[page_index]
+                pix = page.get_pixmap(dpi=dpi, colorspace=pymupdf.csRGB, alpha=False)
+                page_image = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+                crops = extract_lines(page_image)
+                if not crops:
+                    print(f"Warning: no lines detected in {path}, page {page_index + 1}")
+                for line_index, image in enumerate(crops, 1):
+                    yield Line(f"llm_{source}_p{page_index + 1:03d}_l{line_index:03d}", image)
 
 
 def available_run_dir(run_dir: Path) -> Path:
