@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -12,8 +13,10 @@ import requests
 
 from data_generation.split_dataset import discover
 from llm_data_generation.claude_batch import (
-    available_run_dir, batch_status, claude_image, download_results, import_results, prepare_images, submit_batch,
-    token_usage,
+    available_run_dir, batch_status, claude_image, download_results, import_results, prepare_images,
+    prepare_random_groups, submit_batch, submit_merged_batch, import_merged_results,
+    merged_batch_status, download_merged_results, merge_line_images, parse_merged_response, random_page_groups,
+    tesseract_has_text, token_usage,
 )
 from llm_data_generation.generate import Line
 
@@ -208,6 +211,186 @@ class ClaudeBatchTests(unittest.TestCase):
         second["result"]["message"]["usage"] = {"input_tokens": 20, "output_tokens": 50}
         self.write_results([first, second, {"custom_id": "extra", "result": {"type": "errored"}}])
         self.assertEqual(token_usage(self.run / "results.jsonl"), (140, 80, 2, 1))
+
+    def test_submit_notebook_polls_until_batch_ends(self):
+        notebook_path = Path(__file__).resolve().parents[1] / "llm_data_generation" / "02_submit_claude_batch.ipynb"
+        notebook = json.loads(notebook_path.read_text(encoding="utf-8"))
+        cell = next(cell for cell in notebook["cells"] if cell.get("id") == "5b429ac7")
+        status = Mock(side_effect=[
+            {"processing_status": "in_progress", "request_counts": {}},
+            {"processing_status": "canceling", "request_counts": {}},
+            {"processing_status": "ended", "request_counts": {}},
+        ])
+        environment = Mock()
+        environment.environ = {"ANTHROPIC_API_KEY": "test-key"}
+        namespace = {"os": environment, "merged_batch_status": status,
+                     "RUN_DIR": self.run, "WORKSPACE_ID": None}
+        with patch("time.sleep") as sleep:
+            exec(compile("".join(cell["source"]), str(notebook_path), "exec"), namespace)
+        self.assertEqual(status.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
+        sleep.assert_called_with(10)
+
+    def test_merge_and_parse_ten_line_response(self):
+        lines = [Line(f"llm_line_{index}", Image.new("L", (100, 20), 255)) for index in range(1, 11)]
+        merged = merge_line_images(lines, padding=4)
+        self.assertGreater(merged.height, 200)
+        payload = json.dumps({"lines": [{"id": index, "text": f"line {index}"} for index in range(1, 11)]})
+        parsed = parse_merged_response(payload)
+        self.assertEqual(len(parsed), 10)
+        self.assertEqual(parsed[10], "line 10")
+        with self.assertRaisesRegex(ValueError, "Missing transcription for line 2"):
+            parse_merged_response(json.dumps({"lines": [{"id": 1, "text": "one"}]}))
+
+    def test_random_groups_exclude_crops_without_tesseract_text(self):
+        document = pymupdf.open()
+        for _ in range(10):
+            document.new_page(width=200, height=100)
+        document.save(self.pdfs / "long.pdf")
+        document.close()
+        crops = [Image.new("L", (20, 10), index) for index in range(11)]
+        with patch("llm_data_generation.claude_batch.extract_lines", return_value=crops), \
+             patch("llm_data_generation.claude_batch.tesseract_has_text",
+                   side_effect=[False] + [True] * 10) as ocr:
+            groups = list(random_page_groups(self.pdfs, dpi=72, group_count=1, seed=42))
+        self.assertEqual(ocr.call_count, 11)
+        self.assertEqual(groups[0].page_number, 10)
+        self.assertEqual([line.image.getpixel((0, 0)) for line in groups[0].lines], list(range(1, 11)))
+
+    def test_tesseract_text_check_surfaces_errors(self):
+        image = Image.new("L", (40, 20), 255)
+        empty = Mock(returncode=0, stdout=b" \n", stderr=b"")
+        with patch("llm_data_generation.claude_batch.subprocess.run", return_value=empty) as run:
+            self.assertFalse(tesseract_has_text(image))
+        self.assertEqual(run.call_args.args[0][-2:], ["--psm", "3"])
+        failed = Mock(returncode=1, stdout=b"", stderr=b"Tamil model missing")
+        with patch("llm_data_generation.claude_batch.subprocess.run", return_value=failed):
+            with self.assertRaisesRegex(RuntimeError, "Tamil model missing"):
+                tesseract_has_text(image)
+
+    def test_submit_and_import_merged_group(self):
+        lines = [Line(f"llm_book_p010_g001_l{index:03d}", Image.new("L", (4000, 100), 255))
+                 for index in range(1, 11)]
+        group_dir = self.run / "groups" / "llm_book_p010_g001_10lines"
+        group_dir.mkdir(parents=True)
+        line_dir = group_dir / "lines"
+        line_dir.mkdir()
+        line_items = []
+        for index, line in enumerate(lines, 1):
+            line_path = line_dir / f"{index:02d}_{line.stem}.png"
+            line.image.save(line_path)
+            line_items.append({
+                "id": index,
+                "stem": line.stem,
+                "path": str(line_path.relative_to(self.run)),
+                "sha256": hashlib.sha256(line_path.read_bytes()).hexdigest(),
+            })
+        merged = merge_line_images(lines)
+        merged_path = group_dir / "llm_book_p010_g001_10lines.png"
+        merged.save(merged_path)
+        original_merged = merged_path.read_bytes()
+        original_lines = [(self.run / item["path"]).read_bytes() for item in line_items]
+        manifest = {
+            "dpi": 300,
+            "lines_per_group": 10,
+            "numbered_lines": True,
+            "seed": 42,
+            "groups": [{
+                "stem": "llm_book_p010_g001_10lines",
+                "source_pdf": "book.pdf",
+                "page_number": 10,
+                "main_image": str(merged_path.relative_to(self.run)),
+                "main_sha256": hashlib.sha256(merged_path.read_bytes()).hexdigest(),
+                "lines": line_items,
+            }],
+        }
+        (self.run / "merged_batch.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+        response = Mock()
+        response.json.return_value = {"id": "msgbatch_test"}
+        with patch("llm_data_generation.claude_batch.requests.post", return_value=response) as post:
+            self.assertEqual(submit_merged_batch(self.run, "secret", "claude-test"), "msgbatch_test")
+        submitted = json.loads(post.call_args.kwargs["data"])
+        self.assertEqual(len(submitted["requests"]), 1)
+        encoded = submitted["requests"][0]["params"]["messages"][0]["content"][0]["source"]["data"]
+        with Image.open(io.BytesIO(base64.b64decode(encoded))) as sent:
+            self.assertEqual(sent.width, 1568)
+            self.assertAlmostEqual(sent.height / sent.width, merged.height / merged.width, delta=0.001)
+        self.assertEqual(merged_path.read_bytes(), original_merged)
+        self.assertIn("number on the left", submitted["requests"][0]["params"]["messages"][0]["content"][1]["text"])
+        self.assertEqual(json.loads((self.run / "merged_batch.json").read_text(encoding="utf-8"))["image_preprocessing"],
+                         {"max_dimension": 1568, "padding": 0})
+
+        payload = json.dumps({"lines": [{"id": index, "text": f"line {index}"} for index in range(1, 11)]})
+        (self.run / "merged_results.jsonl").write_text(
+            json.dumps({"custom_id": "group_000001", "result": {"type": "succeeded", "message": {
+                "stop_reason": "end_turn", "content": [{"type": "text", "text": payload}],
+            }}}) + "\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(import_merged_results(self.run, self.output), (10, []))
+        self.assertEqual(len(discover(self.output, include=("llm",))), 10)
+        for item, original in zip(line_items, original_lines):
+            self.assertEqual((self.output / f"{item['stem']}.png").read_bytes(), original)
+
+        entries = [{"id": index, "text": f"line {index}"} for index in range(1, 11)]
+        entries[1]["text"] = ""
+        result = self.success("group_000001", json.dumps({"lines": entries}))
+        (self.run / "merged_results.jsonl").write_text(json.dumps(result) + "\n", encoding="utf-8")
+        partial_output = self.root / "partial"
+        saved, errors = import_merged_results(self.run, partial_output)
+        self.assertEqual(saved, 9)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("line 2", errors[0])
+        self.assertFalse((partial_output / f"{line_items[1]['stem']}.png").exists())
+        self.assertEqual(len(discover(partial_output, include=("llm",))), 9)
+
+        entries.pop(2)
+        entries[2]["text"] = "\u0000"
+        result = self.success("group_000001", json.dumps({"lines": entries}))
+        (self.run / "merged_results.jsonl").write_text(json.dumps(result) + "\n", encoding="utf-8")
+        saved, errors = import_merged_results(self.run, self.root / "partial-invalid")
+        self.assertEqual(saved, 7)
+        self.assertEqual(len(errors), 3)
+        self.assertTrue(any("line 3" in error for error in errors))
+        self.assertTrue(any("line 4" in error for error in errors))
+
+        entries.append({"id": 1, "text": "duplicate"})
+        result = self.success("group_000001", json.dumps({"lines": entries}))
+        (self.run / "merged_results.jsonl").write_text(json.dumps(result) + "\n", encoding="utf-8")
+        saved, errors = import_merged_results(self.run, self.root / "duplicate-id")
+        self.assertEqual(saved, 0)
+        self.assertIn("duplicate", errors[0])
+
+        entries = [{"id": index, "text": "" if index == 2 else f"line {index}"}
+                   for index in range(1, 11)]
+        result = self.success("group_000001", json.dumps({"lines": entries}))
+        (self.run / "merged_results.jsonl").write_text(json.dumps(result) + "\n", encoding="utf-8")
+        manifest_path = self.run / "merged_batch.json"
+        submitted_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        submitted_manifest.pop("numbered_lines")
+        manifest_path.write_text(json.dumps(submitted_manifest), encoding="utf-8")
+        saved, errors = import_merged_results(self.run, self.root / "legacy")
+        self.assertEqual(saved, 0)
+        self.assertIn("line 2", errors[0])
+
+        entries[1]["text"] = "line 2"
+        result = self.success("group_000001", json.dumps({"lines": entries}))
+        (self.run / "merged_results.jsonl").write_text(json.dumps(result) + "\n", encoding="utf-8")
+        submitted_manifest["groups"].append(submitted_manifest["groups"][0])
+        manifest_path.write_text(json.dumps(submitted_manifest), encoding="utf-8")
+        saved, errors = import_merged_results(self.run, self.root / "missing-group")
+        self.assertEqual(saved, 10)
+        self.assertEqual(errors, ["group_000002: missing batch result"])
+
+        failure = {"custom_id": "group_000002", "result": {"type": "errored", "error": {"message": "failed"}}}
+        (self.run / "merged_results.jsonl").write_text(
+            json.dumps(result) + "\n" + json.dumps(failure) + "\n", encoding="utf-8"
+        )
+        saved, errors = import_merged_results(self.run, self.root / "failed-group")
+        self.assertEqual(saved, 10)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("group_000002", errors[0])
 
 
 if __name__ == "__main__":

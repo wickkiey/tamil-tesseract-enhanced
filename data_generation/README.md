@@ -99,6 +99,16 @@ It saves `llm_*` pairs separately in `llm_dataset/`. Review them, then use
 `python -m data_generation split --data llm_dataset --include llm --output artifacts/llm-split`.
 The default split selection remains synthetic and human-labelled data.
 
+For Claude batches, run the numbered notebooks in `llm_data_generation/` in order.
+The generation notebook requires Tesseract on PATH with the `tam` language
+installed and checks every candidate crop for OCR output. Tesseract can miss
+text or detect noise, so inspect the generated groups. New merged images show
+crop IDs so that the importer can report and skip invalid individual lines.
+Older unnumbered groups with invalid lines are rejected as potentially
+misaligned. The importer also reports failed or missing batch results.
+Review every image/transcription pair before using it for training; structural
+checks do not prove that Claude's text or crop IDs are correct.
+
 ## Files
 
 | File | Purpose |

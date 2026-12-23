@@ -8,26 +8,39 @@ import io
 import json
 from pathlib import Path
 import re
+import random
+import subprocess
 import tempfile
+from dataclasses import dataclass
+from typing import Iterator
 
+import pymupdf
 import requests
-from PIL import Image, ImageOps
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from data_generation.common import normalized, write_json
-import pymupdf
-from openai import OpenAI
-from PIL import Image
-
-from data_generation.common import normalized
 from data_generation.label_helpers import extract_lines
 from data_generation.split_dataset import source_id
-
-
+from llm_data_generation.generate import Line
 
 API_URL = "https://api.anthropic.com/v1/messages/batches"
 PROMPT = (
     "Transcribe this Tamil line exactly as printed. Preserve punctuation and spacing. "
     "Return only the transcription on a single line, without commentary. Do not invent missing text."
+)
+LEGACY_MERGED_PROMPT = (
+    "The image contains exactly 10 Tamil text lines, ordered from top to bottom. "
+    "Transcribe every line exactly as printed. Preserve punctuation and spacing. "
+    'Return only JSON: {"lines":[{"id":1,"text":"..."}]}. '
+    "Include IDs 1 through 10. Do not invent missing text."
+)
+MERGED_PROMPT = (
+    "The image contains exactly 10 Tamil text lines. Each has a separate number on the left "
+    "identifying its crop; do not include that number in the transcription. "
+    "Transcribe every line exactly as printed. Preserve punctuation and spacing. "
+    'Return only valid JSON: {"lines":[{"id":1,"text":"..."}, ...]}. '
+    "Include one item for every numbered ID 1 through 10. Use an empty text string for "
+    "any line you cannot read. Do not invent missing text."
 )
 
 def pdf_lines(folder: Path, dpi: int = 300, start_page: int = 1) -> Iterator[Line]:
@@ -58,6 +71,130 @@ def pdf_lines(folder: Path, dpi: int = 300, start_page: int = 1) -> Iterator[Lin
                     print(f"Warning: no lines detected in {path}, page {page_index + 1}")
                 for line_index, image in enumerate(crops, 1):
                     yield Line(f"llm_{source}_p{page_index + 1:03d}_l{line_index:03d}", image)
+
+
+@dataclass
+class BatchGroup:
+    stem: str
+    source_pdf: Path
+    page_number: int
+    lines: list[Line]
+
+
+def merge_line_images(lines: list[Line], padding: int = 8) -> Image.Image:
+    """Create a numbered, top-to-bottom image while retaining every source line."""
+    if len(lines) != 10:
+        raise ValueError("A batch group must contain exactly 10 lines")
+    if not isinstance(padding, int) or isinstance(padding, bool) or padding < 0:
+        raise ValueError("padding must be a nonnegative whole number")
+    images = [line.image.convert("L") for line in lines]
+    width = max(image.width for image in images)
+    font = ImageFont.load_default(size=max(24, round(width * 0.025)))
+    margin = max(8, round(font.size * 0.15))
+    label_width = round(font.getlength("10")) + margin * 2
+    row_heights = [max(image.height, font.size + 2 * margin) for image in images]
+    height = sum(row_heights) + padding * (len(images) - 1)
+    merged = Image.new("L", (width + label_width, height), 255)
+    draw = ImageDraw.Draw(merged)
+    y = 0
+    for index, (image, row_height) in enumerate(zip(images, row_heights), 1):
+        x = label_width + (width - image.width) // 2
+        merged.paste(image, (x, y + (row_height - image.height) // 2))
+        top, bottom = font.getbbox(str(index))[1::2]
+        draw.text((margin, y + (row_height - (bottom - top)) // 2 - top),
+                  str(index), fill=0, font=font)
+        y += row_height + padding
+    return merged
+
+
+def tesseract_has_text(image: Image.Image) -> bool:
+    """Use Tamil Tesseract automatic segmentation to reject crops with no detected text."""
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    result = subprocess.run(
+        ["tesseract", "stdin", "stdout", "-l", "tam", "--psm", "3"],
+        input=buffer.getvalue(), capture_output=True,
+    )
+    if result.returncode:
+        raise RuntimeError(result.stderr.decode("utf-8", errors="replace").strip() or "Tesseract failed")
+    return bool(result.stdout.decode("utf-8", errors="replace").strip())
+
+
+def random_page_groups(folder: Path, dpi: int = 300, group_count: int = 10,
+                       lines_per_group: int = 10, seed: int | None = None) -> Iterator[BatchGroup]:
+    """Randomly choose eligible PDFs and pages, always starting at PDF page 10 or later."""
+    if not folder.is_dir():
+        raise FileExistsError(f"PDF folder not found: {folder}")
+    if dpi <= 0:
+        raise ValueError("dpi must be positive")
+    if not isinstance(group_count, int) or isinstance(group_count, bool) or group_count < 1:
+        raise ValueError("group_count must be a positive whole number")
+    if not isinstance(lines_per_group, int) or isinstance(lines_per_group, bool) or lines_per_group < 1:
+        raise ValueError("lines_per_group must be a positive whole number")
+
+    pdfs = sorted(path for path in folder.rglob("*")
+                  if path.is_file() and path.suffix.lower() == ".pdf")
+    if not pdfs:
+        raise ValueError(f"No PDF files found in {folder}")
+    rng = random.Random(seed)
+    eligible: list[tuple[Path, int]] = []
+    for path in pdfs:
+        with pymupdf.open(path) as document:
+            page_count = len(document)
+        if page_count >= 10:
+            eligible.append((path, page_count))
+    if not eligible:
+        raise ValueError("No PDFs with at least 10 pages found")
+
+    produced = 0
+    attempts = 0
+    seen_pages: set[tuple[Path, int]] = set()
+    while produced < group_count and attempts < group_count * 30:
+        attempts += 1
+        path, page_count = eligible[rng.randrange(len(eligible))]
+        page_number = rng.randint(10, page_count)
+        page_key = (path, page_number)
+        if page_key in seen_pages:
+            continue
+        seen_pages.add(page_key)
+
+        pdf_hash = hashlib.sha256(path.read_bytes()).hexdigest()[:12]
+        source = f"{source_id(path.stem)[:40]}-{pdf_hash}-{dpi}dpi"
+        with pymupdf.open(path) as document:
+            page = document[page_number - 1]
+            pix = page.get_pixmap(dpi=dpi, colorspace=pymupdf.csRGB, alpha=False)
+            page_image = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+            crops = extract_lines(page_image)
+        selected: list[Image.Image] = []
+        rejected = 0
+        for crop in crops:
+            if tesseract_has_text(crop):
+                selected.append(crop)
+                if len(selected) == lines_per_group:
+                    break
+            else:
+                rejected += 1
+        if rejected:
+            print(f"Skipped {rejected} crop(s) without Tesseract text in {source}, page {page_number}")
+        if len(selected) < lines_per_group:
+            print(f"Skipping {source}, page {page_number}: only {len(selected)} crops with Tesseract text")
+            continue
+        group_number = produced + 1
+        stem_lines = [
+            Line(
+                f"llm_{source}_p{page_number:03d}_ocr_g{group_number:03d}_l{line_number:03d}",
+                image,
+            )
+            for line_number, image in enumerate(selected, 1)
+        ]
+        stem = f"llm_{source}_p{page_number:03d}_ocr_g{group_number:03d}_10lines"
+        produced += 1
+        yield BatchGroup(stem=stem, source_pdf=path, page_number=page_number, lines=stem_lines)
+    if produced < group_count:
+        raise ValueError(
+            f"Could only find {produced} groups with {lines_per_group} lines "
+            f"from PDFs with at least 10 pages"
+        )
 
 
 def available_run_dir(run_dir: Path) -> Path:
@@ -101,6 +238,79 @@ def prepare_images(pdf_folder: Path, run_dir: Path, dpi: int = 300, start_page: 
     if not count:
         print("No new images to submit")
     return count
+
+
+def prepare_random_groups(pdf_folder: Path, run_dir: Path, dpi: int = 300,
+                          group_count: int = 10, lines_per_group: int = 10,
+                          seed: int | None = None, output: Path | None = None) -> dict:
+    """Create 10-line source folders and their merged PNGs for Claude review."""
+    if lines_per_group != 10:
+        raise ValueError("Claude batch groups must contain exactly 10 lines")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    existing_manifest = run_dir / "merged_batch.json"
+    existing_groups = run_dir / "groups"
+    if existing_manifest.is_file() and existing_groups.is_dir():
+        manifest = json.loads(existing_manifest.read_text(encoding="utf-8"))
+        print(f"Reusing existing run: {run_dir}")
+        print(f"Groups: {len(manifest.get('groups', []))}")
+        return manifest
+    groups_dir = run_dir / "groups"
+    groups_dir.mkdir(exist_ok=False)
+
+    manifest = {
+        "dpi": dpi,
+        "lines_per_group": lines_per_group,
+        "numbered_lines": True,
+        "seed": seed,
+        "groups": [],
+    }
+    generated = 0
+    skipped = 0
+    for group in random_page_groups(
+        pdf_folder, dpi=dpi, group_count=group_count,
+        lines_per_group=lines_per_group, seed=seed,
+    ):
+        individual_paths: list[dict] = []
+        complete = all(
+            (output / f"{line.stem}.png").exists()
+            and (output / f"{line.stem}.gt.txt").exists()
+            for line in group.lines
+        ) if output is not None else False
+        if complete:
+            skipped += 1
+            continue
+
+        folder = groups_dir / group.stem
+        folder.mkdir(exist_ok=False)
+        line_folder = folder / "lines"
+        line_folder.mkdir()
+        for line_number, line in enumerate(group.lines, 1):
+            line_path = line_folder / f"{line_number:02d}_{line.stem}.png"
+            line.image.save(line_path, format="PNG", dpi=(dpi, dpi))
+            individual_paths.append({
+                "id": line_number,
+                "stem": line.stem,
+                "path": str(line_path.relative_to(run_dir)),
+                "sha256": hashlib.sha256(line_path.read_bytes()).hexdigest(),
+            })
+
+        merged_path = folder / f"{group.stem}.png"
+        merge_line_images(group.lines).save(merged_path, format="PNG", dpi=(dpi, dpi))
+        manifest["groups"].append({
+            "stem": group.stem,
+            "source_pdf": str(group.source_pdf),
+            "page_number": group.page_number,
+            "main_image": str(merged_path.relative_to(run_dir)),
+            "main_sha256": hashlib.sha256(merged_path.read_bytes()).hexdigest(),
+            "lines": individual_paths,
+        })
+        generated += 1
+
+    manifest_path = run_dir / "merged_batch.json"
+    write_json(manifest_path, manifest)
+    print(f"Generated {generated} group(s); skipped {skipped} existing complete group(s)")
+    print(f"Manifest: {manifest_path}")
+    return manifest
 
 
 def _headers(api_key: str, workspace_id: str | None = None) -> dict[str, str]:
@@ -197,6 +407,72 @@ def submit_batch(run_dir: Path, api_key: str, model: str, max_tokens: int = 1024
     return batch_id
 
 
+def submit_merged_batch(run_dir: Path, api_key: str, model: str, max_tokens: int = 1024,
+                        workspace_id: str | None = None) -> str:
+    """Submit one request per merged image, resizing its longest side to at most 1568 pixels."""
+    manifest_path = run_dir / "merged_batch.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"Merged batch manifest not found: {manifest_path}")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest.get("batch_id"):
+        raise FileExistsError("This merged batch is already submitted; do not resubmit it")
+    if not manifest.get("groups"):
+        raise ValueError("No generated batch groups found")
+    if len(manifest["groups"]) > 100_000:
+        raise ValueError("Claude batches allow at most 100,000 requests")
+
+    batch_requests = []
+    estimated_bytes = 0
+    for index, group in enumerate(manifest["groups"], 1):
+        main_path = run_dir / group["main_image"]
+        if not main_path.is_file():
+            raise FileNotFoundError(f"Merged image not found: {main_path}")
+        if hashlib.sha256(main_path.read_bytes()).hexdigest() != group["main_sha256"]:
+            raise ValueError(f"Merged image changed since preparation: {main_path}")
+        image = claude_image(main_path, max_dimension=1568, padding=0)
+        buffer = io.BytesIO()
+        image.save(buffer, format="PNG")
+        encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
+        estimated_bytes += len(encoded) + 1024
+        if estimated_bytes > 250_000_000:
+            raise ValueError("Batch is too large; prepare fewer groups")
+        batch_requests.append({
+            "custom_id": f"group_{index:06d}",
+            "params": {
+                "model": model,
+                "max_tokens": max_tokens,
+                "messages": [{"role": "user", "content": [
+                    {"type": "image", "source": {
+                        "type": "base64", "media_type": "image/png", "data": encoded,
+                    }},
+                    {"type": "text", "text": (
+                        MERGED_PROMPT if manifest.get("numbered_lines") is True else LEGACY_MERGED_PROMPT
+                    )},
+                ]}],
+            },
+        })
+
+    payload = json.dumps({"requests": batch_requests}).encode("utf-8")
+    if len(payload) > 256_000_000:
+        raise ValueError("Batch exceeds the API's 256 MB request limit")
+    manifest["image_preprocessing"] = {"max_dimension": 1568, "padding": 0}
+    manifest["batch_id"] = None
+    write_json(manifest_path, manifest)
+    response = requests.post(
+        API_URL,
+        headers={**_headers(api_key, workspace_id), "content-type": "application/json"},
+        data=payload,
+        timeout=120,
+    )
+    response.raise_for_status()
+    batch_id = response.json()["id"]
+    if not isinstance(batch_id, str) or not re.fullmatch(r"msgbatch_[A-Za-z0-9_-]+", batch_id):
+        raise ValueError("Invalid batch ID in Claude response; check the Claude Console")
+    manifest["batch_id"] = batch_id
+    write_json(manifest_path, manifest)
+    return batch_id
+
+
 def _load_batch(run_dir: Path) -> tuple[str, dict]:
     manifest = json.loads((run_dir / "batch.json").read_text(encoding="utf-8"))
     batch_id = manifest["batch_id"]
@@ -210,6 +486,39 @@ def batch_status(run_dir: Path, api_key: str, workspace_id: str | None = None) -
     response = requests.get(f"{API_URL}/{batch_id}", headers=_headers(api_key, workspace_id), timeout=120)
     response.raise_for_status()
     return response.json()
+
+
+def _load_merged_batch(run_dir: Path) -> tuple[str, dict]:
+    manifest_path = run_dir / "merged_batch.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    batch_id = manifest.get("batch_id")
+    if not isinstance(batch_id, str) or not re.fullmatch(r"msgbatch_[A-Za-z0-9_-]+", batch_id):
+        raise ValueError("No valid batch ID recorded; check the Claude Console")
+    return batch_id, manifest
+
+
+def merged_batch_status(run_dir: Path, api_key: str, workspace_id: str | None = None) -> dict:
+    batch_id, _ = _load_merged_batch(run_dir)
+    response = requests.get(f"{API_URL}/{batch_id}", headers=_headers(api_key, workspace_id), timeout=120)
+    response.raise_for_status()
+    return response.json()
+
+
+def download_merged_results(run_dir: Path, api_key: str, workspace_id: str | None = None) -> Path:
+    batch_id, _ = _load_merged_batch(run_dir)
+    status = merged_batch_status(run_dir, api_key, workspace_id)
+    if status["processing_status"] != "ended":
+        raise ValueError(f"Batch is not finished: {status['processing_status']}")
+    destination = run_dir / "merged_results.jsonl"
+    temporary = run_dir / "merged_results.jsonl.part"
+    with requests.get(f"{API_URL}/{batch_id}/results", headers=_headers(api_key, workspace_id),
+                      timeout=120, stream=True) as response:
+        response.raise_for_status()
+        with temporary.open("wb") as handle:
+            for chunk in response.iter_content(chunk_size=65536):
+                handle.write(chunk)
+    temporary.replace(destination)
+    return destination
 
 
 def download_results(run_dir: Path, api_key: str, workspace_id: str | None = None) -> Path:
@@ -298,4 +607,124 @@ def import_results(run_dir: Path, output: Path) -> tuple[int, list[str]]:
         with text_path.open("x", encoding="utf-8", newline="\n") as handle:
             handle.write(text + "\n")
         saved += 1
+    return saved, errors
+
+
+def _parse_merged_lines(text: str) -> tuple[dict[int, str], list[str]]:
+    """Parse identifiable lines, reporting invalid or missing transcriptions."""
+    raw = text.strip()
+    if raw.startswith("```") and raw.endswith("```"):
+        raw = raw.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Response is not valid JSON: {exc}") from exc
+    entries = payload.get("lines") if isinstance(payload, dict) else None
+    if not isinstance(entries, list):
+        raise ValueError("Response must contain a lines array")
+    result: dict[int, str] = {}
+    errors: list[str] = []
+    seen: set[int] = set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError("Every line must be a JSON object")
+        identifier = entry.get("id")
+        text_value = entry.get("text")
+        if not isinstance(identifier, int) or isinstance(identifier, bool):
+            raise ValueError("Every line must have an integer id")
+        if identifier < 1 or identifier > 10 or identifier in seen:
+            raise ValueError(f"Unexpected or duplicate line ID: {identifier}")
+        seen.add(identifier)
+        if not isinstance(text_value, str):
+            errors.append(f"Invalid transcription for line {identifier}: text must be a string")
+            continue
+        try:
+            result[identifier] = normalized(text_value)
+        except ValueError as exc:
+            errors.append(f"Invalid transcription for line {identifier}: {exc}")
+    errors.extend(f"Missing transcription for line {identifier}" for identifier in sorted(set(range(1, 11)) - seen))
+    return result, errors
+
+
+def parse_merged_response(text: str) -> dict[int, str]:
+    """Parse and validate all 10 lines of a legacy unnumbered image."""
+    result, errors = _parse_merged_lines(text)
+    if errors:
+        raise ValueError(errors[0])
+    return result
+
+
+def import_merged_results(run_dir: Path, output: Path) -> tuple[int, list[str]]:
+    """Import 10 transcriptions from each merged Claude result as Tesseract pairs."""
+    _, manifest = _load_merged_batch(run_dir)
+    results: dict[str, dict] = {}
+    results_path = run_dir / "merged_results.jsonl"
+    if not results_path.is_file():
+        raise FileNotFoundError(f"Merged results not found: {results_path}")
+    with results_path.open(encoding="utf-8") as handle:
+        for line in handle:
+            result = json.loads(line)
+            identifier = result["custom_id"]
+            if identifier in results:
+                raise ValueError(f"Duplicate result ID: {identifier}")
+            results[identifier] = result["result"]
+
+    expected = {f"group_{index:06d}" for index in range(1, len(manifest["groups"]) + 1)}
+    unexpected = set(results) - expected
+    if unexpected:
+        raise ValueError(f"Unexpected result IDs: {sorted(unexpected)}")
+
+    saved = 0
+    errors = [f"{identifier}: missing batch result" for identifier in sorted(expected - set(results))]
+    output.mkdir(parents=True, exist_ok=True)
+    for index, group in enumerate(manifest["groups"], 1):
+        identifier = f"group_{index:06d}"
+        stem = group["stem"]
+        if identifier not in results:
+            continue
+        result = results[identifier]
+        if result["type"] != "succeeded":
+            errors.append(f"{identifier} ({stem}): {result}")
+            continue
+        message = result["message"]
+        if message.get("stop_reason") != "end_turn":
+            errors.append(f"{identifier} ({stem}): stop reason {message.get('stop_reason')}")
+            continue
+        blocks = [block["text"] for block in message["content"] if block["type"] == "text"]
+        if len(blocks) != 1:
+            errors.append(f"{identifier} ({stem}): expected exactly one JSON text block")
+            continue
+        try:
+            if manifest.get("numbered_lines") is True:
+                transcriptions, line_errors = _parse_merged_lines(blocks[0])
+                errors.extend(f"{identifier} ({stem}): {error}" for error in line_errors)
+            else:
+                transcriptions = parse_merged_response(blocks[0])
+        except ValueError as exc:
+            errors.append(f"{identifier} ({stem}): {exc}")
+            continue
+
+        for line_info in group["lines"]:
+            line_id = line_info["id"]
+            if line_id not in transcriptions:
+                continue
+            line_path = run_dir / line_info["path"]
+            if not line_path.is_file():
+                raise FileNotFoundError(f"Prepared line image not found: {line_path}")
+            if hashlib.sha256(line_path.read_bytes()).hexdigest() != line_info["sha256"]:
+                raise ValueError(f"Prepared line image changed: {line_path}")
+            image_path = output / f"{line_info['stem']}.png"
+            text_path = output / f"{line_info['stem']}.gt.txt"
+            text = transcriptions[line_id]
+            if image_path.exists() or text_path.exists():
+                if (image_path.is_file() and text_path.is_file()
+                        and image_path.read_bytes() == line_path.read_bytes()
+                        and text_path.read_text(encoding="utf-8") == text + "\n"):
+                    continue
+                raise FileExistsError(f"Existing or incomplete pair differs: {line_info['stem']}")
+            with image_path.open("xb") as handle:
+                handle.write(line_path.read_bytes())
+            with text_path.open("x", encoding="utf-8", newline="\n") as handle:
+                handle.write(text + "\n")
+            saved += 1
     return saved, errors
