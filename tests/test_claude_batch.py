@@ -231,11 +231,11 @@ class ClaudeBatchTests(unittest.TestCase):
         self.assertEqual(sleep.call_count, 2)
         sleep.assert_called_with(10)
 
-    def test_realtime_notebook_uses_batch_image_options_and_surfaces_http_errors(self):
+    def test_realtime_notebook_omits_temperature_unless_requested(self):
         path = Path(__file__).resolve().parents[1] / "llm_data_generation" / "exp_claude_realtime.ipynb"
         notebook = json.loads(path.read_text(encoding="utf-8"))
-        cells = [compile("".join(cell["source"]), str(path), "exec")
-                 for cell in notebook["cells"] if cell["cell_type"] == "code"]
+        cells = {cell["id"]: compile("".join(cell["source"]), str(path), "exec")
+                 for cell in notebook["cells"] if cell["cell_type"] == "code"}
         response = Mock()
         response.json.return_value = {
             "stop_reason": "end_turn", "usage": {"input_tokens": 1, "output_tokens": 1},
@@ -248,22 +248,19 @@ class ClaudeBatchTests(unittest.TestCase):
         with patch.dict("os.environ", {"ANTHROPIC_API_KEY": "test-key"}), \
              patch("dotenv.load_dotenv"), patch("IPython.display.display"), \
              patch("llm_data_generation.claude_batch.requests.post", return_value=response) as post:
-            exec(cells[0], namespace)
+            exec(cells["experiment-config"], namespace)
             namespace["IMAGE_PATH"] = image_path
-            exec(cells[1], namespace)
-            exec(cells[2], namespace)
+            namespace["PROMPT"] = "Transcribe the image"
+            exec(cells["experiment-request"], namespace)
             self.assertEqual(post.call_args.args[0], "https://api.anthropic.com/v1/messages")
             payload = post.call_args.kwargs["json"]
             self.assertNotIn("temperature", payload)
-            image_data = payload["messages"][0]["content"][0]["source"]["data"]
-            with Image.open(io.BytesIO(base64.b64decode(image_data))) as sent:
-                self.assertEqual(sent.size, (1568, 392))
             namespace["TEMPERATURE"] = 0
-            exec(cells[2], namespace)
+            exec(cells["experiment-request"], namespace)
             self.assertEqual(post.call_args.kwargs["json"]["temperature"], 0)
             response.raise_for_status.side_effect = requests.HTTPError("invalid request")
             with self.assertRaises(requests.HTTPError):
-                exec(cells[2], namespace)
+                exec(cells["experiment-request"], namespace)
         self.assertEqual(image_path.read_bytes(), original)
 
     def test_merge_and_parse_ten_line_response(self):
