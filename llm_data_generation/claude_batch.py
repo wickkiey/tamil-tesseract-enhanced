@@ -43,6 +43,61 @@ MERGED_PROMPT = (
     "any line you cannot read. Do not invent missing text."
 )
 
+_SOURCE_LINE = re.compile(
+    r"^llm_.+-([0-9a-f]{12})-(\d+)dpi_p(\d+)_(.+)$"
+)
+_CROP_LINE = re.compile(r"ocr_c(\d+)$")
+PageKey = tuple[str, int]
+ExistingLines = dict[PageKey, set[tuple[int, int]] | None]
+
+
+def _record_existing_line(existing: ExistingLines, stem: str, origin: Path) -> None:
+    match = _SOURCE_LINE.fullmatch(stem)
+    if not match:
+        raise ValueError(f"Cannot identify PDF and page for existing line {stem} in {origin}")
+    pdf_hash, dpi, page, suffix = match.groups()
+    key = (pdf_hash, int(page))
+    crop = _CROP_LINE.fullmatch(suffix)
+    if crop is None:
+        existing[key] = None
+    elif key not in existing:
+        existing[key] = {(int(dpi), int(crop.group(1)))}
+    elif existing[key] is not None:
+        existing[key].add((int(dpi), int(crop.group(1))))
+
+
+def existing_batch_lines(run_dir: Path, output: Path | None) -> ExistingLines:
+    """Index locally prepared sibling batches and the configured output dataset."""
+    existing: ExistingLines = {}
+    for folder in sorted(run_dir.parent.iterdir()):
+        if folder == run_dir or not folder.is_dir():
+            continue
+        manifest_path = folder / "merged_batch.json"
+        if not manifest_path.is_file():
+            if (folder / "groups").is_dir():
+                raise ValueError(f"Batch has a groups folder but no manifest: {folder}")
+            continue
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        for group in manifest["groups"]:
+            for line in group["lines"]:
+                _record_existing_line(existing, line["stem"], manifest_path)
+
+    if output is not None and output.exists():
+        if not output.is_dir():
+            raise NotADirectoryError(f"Dataset path is not a directory: {output}")
+        for path in output.iterdir():
+            if not path.is_file() or not path.name.startswith("llm_"):
+                continue
+            if path.name.endswith(".gt.txt"):
+                stem = path.name.removesuffix(".gt.txt")
+            elif path.suffix == ".png":
+                stem = path.stem
+            else:
+                continue
+            _record_existing_line(existing, stem, output)
+    return existing
+
+
 def pdf_lines(folder: Path, dpi: int = 300, start_page: int = 1) -> Iterator[Line]:
     """Yield grayscale line crops starting at the given 1-based page of each PDF."""
     if not folder.is_dir():
@@ -121,7 +176,8 @@ def tesseract_has_text(image: Image.Image) -> bool:
 
 
 def random_page_groups(folder: Path, dpi: int = 300, group_count: int = 10,
-                       lines_per_group: int = 10, seed: int | None = None) -> Iterator[BatchGroup]:
+                       lines_per_group: int = 10, seed: int | None = None,
+                       existing: ExistingLines | None = None) -> Iterator[BatchGroup]:
     """Randomly choose eligible PDFs and pages, always starting at PDF page 10 or later."""
     if not folder.is_dir():
         raise FileExistsError(f"PDF folder not found: {folder}")
@@ -137,63 +193,77 @@ def random_page_groups(folder: Path, dpi: int = 300, group_count: int = 10,
     if not pdfs:
         raise ValueError(f"No PDF files found in {folder}")
     rng = random.Random(seed)
-    eligible: list[tuple[Path, int]] = []
+    eligible: list[tuple[Path, int, str]] = []
     for path in pdfs:
         with pymupdf.open(path) as document:
             page_count = len(document)
         if page_count >= 10:
-            eligible.append((path, page_count))
+            pdf_hash = hashlib.sha256(path.read_bytes()).hexdigest()[:12]
+            eligible.append((path, page_count, pdf_hash))
     if not eligible:
         raise ValueError("No PDFs with at least 10 pages found")
 
     produced = 0
-    attempts = 0
-    seen_pages: set[tuple[Path, int]] = set()
-    while produced < group_count and attempts < group_count * 30:
-        attempts += 1
-        path, page_count = eligible[rng.randrange(len(eligible))]
-        page_number = rng.randint(10, page_count)
-        page_key = (path, page_number)
-        if page_key in seen_pages:
-            continue
-        seen_pages.add(page_key)
-
-        pdf_hash = hashlib.sha256(path.read_bytes()).hexdigest()[:12]
-        source = f"{source_id(path.stem)[:40]}-{pdf_hash}-{dpi}dpi"
-        with pymupdf.open(path) as document:
-            page = document[page_number - 1]
-            pix = page.get_pixmap(dpi=dpi, colorspace=pymupdf.csRGB, alpha=False)
-            page_image = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
-            crops = extract_lines(page_image)
-        selected: list[Image.Image] = []
-        rejected = 0
-        for crop in crops:
-            if tesseract_has_text(crop):
-                selected.append(crop)
-                if len(selected) == lines_per_group:
-                    break
-            else:
-                rejected += 1
-        if rejected:
-            print(f"Skipped {rejected} crop(s) without Tesseract text in {source}, page {page_number}")
-        if len(selected) < lines_per_group:
-            print(f"Skipping {source}, page {page_number}: only {len(selected)} crops with Tesseract text")
-            continue
-        group_number = produced + 1
-        stem_lines = [
-            Line(
-                f"llm_{source}_p{page_number:03d}_ocr_g{group_number:03d}_l{line_number:03d}",
-                image,
-            )
-            for line_number, image in enumerate(selected, 1)
-        ]
-        stem = f"llm_{source}_p{page_number:03d}_ocr_g{group_number:03d}_10lines"
-        produced += 1
-        yield BatchGroup(stem=stem, source_pdf=path, page_number=page_number, lines=stem_lines)
+    pages = [(path, page_number, pdf_hash)
+             for path, page_count, pdf_hash in eligible
+             for page_number in range(10, page_count + 1)]
+    rng.shuffle(pages)
+    existing = {key: None if value is None else value.copy()
+                for key, value in (existing or {}).items()}
+    while produced < group_count:
+        seen_pages: set[PageKey] = set()
+        produced_before_pass = produced
+        for path, page_number, pdf_hash in pages:
+            page_key = (pdf_hash, page_number)
+            if page_key in seen_pages:
+                continue
+            seen_pages.add(page_key)
+            used = existing.get(page_key, set())
+            if used is None or any(previous_dpi != dpi for previous_dpi, _ in used):
+                continue
+            source = f"{source_id(path.stem)[:40]}-{pdf_hash}-{dpi}dpi"
+            with pymupdf.open(path) as document:
+                page = document[page_number - 1]
+                pix = page.get_pixmap(dpi=dpi, colorspace=pymupdf.csRGB, alpha=False)
+                page_image = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+                crops = extract_lines(page_image)
+            selected: list[tuple[int, Image.Image]] = []
+            rejected = 0
+            for crop_number, crop in enumerate(crops, 1):
+                if (dpi, crop_number) in used:
+                    continue
+                if tesseract_has_text(crop):
+                    selected.append((crop_number, crop))
+                    if len(selected) == lines_per_group:
+                        break
+                else:
+                    rejected += 1
+            if rejected:
+                print(f"Skipped {rejected} crop(s) without Tesseract text in {source}, page {page_number}")
+            if len(selected) < lines_per_group:
+                print(f"Skipping {source}, page {page_number}: only {len(selected)} crops with Tesseract text")
+                continue
+            used.update((dpi, crop_number) for crop_number, _ in selected)
+            existing[page_key] = used
+            group_number = produced + 1
+            stem_lines = [
+                Line(
+                    f"llm_{source}_p{page_number:03d}_ocr_c{crop_number:03d}",
+                    image,
+                )
+                for crop_number, image in selected
+            ]
+            stem = f"llm_{source}_p{page_number:03d}_ocr_g{group_number:03d}_10lines"
+            produced += 1
+            yield BatchGroup(stem=stem, source_pdf=path, page_number=page_number, lines=stem_lines)
+            if produced == group_count:
+                break
+        if produced == produced_before_pass:
+            break
     if produced < group_count:
         raise ValueError(
-            f"Could only find {produced} groups with {lines_per_group} lines "
-            f"from PDFs with at least 10 pages"
+            f"Could only find {produced} new groups with {lines_per_group} lines "
+            f"from PDFs with at least 10 pages; existing batches and dataset lines were excluded"
         )
 
 
@@ -254,9 +324,9 @@ def prepare_random_groups(pdf_folder: Path, run_dir: Path, dpi: int = 300,
         print(f"Reusing existing run: {run_dir}")
         print(f"Groups: {len(manifest.get('groups', []))}")
         return manifest
-    groups_dir = run_dir / "groups"
-    groups_dir.mkdir(exist_ok=False)
-
+    if existing_manifest.exists() or existing_groups.exists():
+        raise FileExistsError(f"Incomplete run; inspect and resolve it before retrying: {run_dir}")
+    existing = existing_batch_lines(run_dir, output)
     manifest = {
         "dpi": dpi,
         "lines_per_group": lines_per_group,
@@ -264,51 +334,45 @@ def prepare_random_groups(pdf_folder: Path, run_dir: Path, dpi: int = 300,
         "seed": seed,
         "groups": [],
     }
-    generated = 0
-    skipped = 0
-    for group in random_page_groups(
-        pdf_folder, dpi=dpi, group_count=group_count,
-        lines_per_group=lines_per_group, seed=seed,
-    ):
-        individual_paths: list[dict] = []
-        complete = all(
-            (output / f"{line.stem}.png").exists()
-            and (output / f"{line.stem}.gt.txt").exists()
-            for line in group.lines
-        ) if output is not None else False
-        if complete:
-            skipped += 1
-            continue
+    with tempfile.TemporaryDirectory(prefix=".preparing-", dir=run_dir) as temporary:
+        staging = Path(temporary)
+        groups_dir = staging / "groups"
+        groups_dir.mkdir()
+        for group in random_page_groups(
+            pdf_folder, dpi=dpi, group_count=group_count,
+            lines_per_group=lines_per_group, seed=seed, existing=existing,
+        ):
+            individual_paths: list[dict] = []
+            folder = groups_dir / group.stem
+            folder.mkdir(exist_ok=False)
+            line_folder = folder / "lines"
+            line_folder.mkdir()
+            for line_number, line in enumerate(group.lines, 1):
+                line_path = line_folder / f"{line_number:02d}_{line.stem}.png"
+                line.image.save(line_path, format="PNG", dpi=(dpi, dpi))
+                individual_paths.append({
+                    "id": line_number,
+                    "stem": line.stem,
+                    "path": str(line_path.relative_to(staging)),
+                    "sha256": hashlib.sha256(line_path.read_bytes()).hexdigest(),
+                })
 
-        folder = groups_dir / group.stem
-        folder.mkdir(exist_ok=False)
-        line_folder = folder / "lines"
-        line_folder.mkdir()
-        for line_number, line in enumerate(group.lines, 1):
-            line_path = line_folder / f"{line_number:02d}_{line.stem}.png"
-            line.image.save(line_path, format="PNG", dpi=(dpi, dpi))
-            individual_paths.append({
-                "id": line_number,
-                "stem": line.stem,
-                "path": str(line_path.relative_to(run_dir)),
-                "sha256": hashlib.sha256(line_path.read_bytes()).hexdigest(),
+            merged_path = folder / f"{group.stem}.png"
+            merge_line_images(group.lines).save(merged_path, format="PNG", dpi=(dpi, dpi))
+            manifest["groups"].append({
+                "stem": group.stem,
+                "source_pdf": str(group.source_pdf),
+                "page_number": group.page_number,
+                "main_image": str(merged_path.relative_to(staging)),
+                "main_sha256": hashlib.sha256(merged_path.read_bytes()).hexdigest(),
+                "lines": individual_paths,
             })
 
-        merged_path = folder / f"{group.stem}.png"
-        merge_line_images(group.lines).save(merged_path, format="PNG", dpi=(dpi, dpi))
-        manifest["groups"].append({
-            "stem": group.stem,
-            "source_pdf": str(group.source_pdf),
-            "page_number": group.page_number,
-            "main_image": str(merged_path.relative_to(run_dir)),
-            "main_sha256": hashlib.sha256(merged_path.read_bytes()).hexdigest(),
-            "lines": individual_paths,
-        })
-        generated += 1
-
-    manifest_path = run_dir / "merged_batch.json"
-    write_json(manifest_path, manifest)
-    print(f"Generated {generated} group(s); skipped {skipped} existing complete group(s)")
+        write_json(staging / "merged_batch.json", manifest)
+        groups_dir.rename(existing_groups)
+        (staging / "merged_batch.json").rename(existing_manifest)
+    print(f"Generated {len(manifest['groups'])} group(s), excluding existing batch and dataset lines")
+    manifest_path = existing_manifest
     print(f"Manifest: {manifest_path}")
     return manifest
 

@@ -231,6 +231,41 @@ class ClaudeBatchTests(unittest.TestCase):
         self.assertEqual(sleep.call_count, 2)
         sleep.assert_called_with(10)
 
+    def test_realtime_notebook_uses_batch_image_options_and_surfaces_http_errors(self):
+        path = Path(__file__).resolve().parents[1] / "llm_data_generation" / "exp_claude_realtime.ipynb"
+        notebook = json.loads(path.read_text(encoding="utf-8"))
+        cells = [compile("".join(cell["source"]), str(path), "exec")
+                 for cell in notebook["cells"] if cell["cell_type"] == "code"]
+        response = Mock()
+        response.json.return_value = {
+            "stop_reason": "end_turn", "usage": {"input_tokens": 1, "output_tokens": 1},
+            "content": [{"type": "text", "text": "test transcription"}],
+        }
+        image_path = self.root / "experiment.png"
+        Image.new("L", (4000, 1000), 255).save(image_path)
+        original = image_path.read_bytes()
+        namespace = {}
+        with patch.dict("os.environ", {"ANTHROPIC_API_KEY": "test-key"}), \
+             patch("dotenv.load_dotenv"), patch("IPython.display.display"), \
+             patch("llm_data_generation.claude_batch.requests.post", return_value=response) as post:
+            exec(cells[0], namespace)
+            namespace["IMAGE_PATH"] = image_path
+            exec(cells[1], namespace)
+            exec(cells[2], namespace)
+            self.assertEqual(post.call_args.args[0], "https://api.anthropic.com/v1/messages")
+            payload = post.call_args.kwargs["json"]
+            self.assertNotIn("temperature", payload)
+            image_data = payload["messages"][0]["content"][0]["source"]["data"]
+            with Image.open(io.BytesIO(base64.b64decode(image_data))) as sent:
+                self.assertEqual(sent.size, (1568, 392))
+            namespace["TEMPERATURE"] = 0
+            exec(cells[2], namespace)
+            self.assertEqual(post.call_args.kwargs["json"]["temperature"], 0)
+            response.raise_for_status.side_effect = requests.HTTPError("invalid request")
+            with self.assertRaises(requests.HTTPError):
+                exec(cells[2], namespace)
+        self.assertEqual(image_path.read_bytes(), original)
+
     def test_merge_and_parse_ten_line_response(self):
         lines = [Line(f"llm_line_{index}", Image.new("L", (100, 20), 255)) for index in range(1, 11)]
         merged = merge_line_images(lines, padding=4)
@@ -256,6 +291,97 @@ class ClaudeBatchTests(unittest.TestCase):
         self.assertEqual(ocr.call_count, 11)
         self.assertEqual(groups[0].page_number, 10)
         self.assertEqual([line.image.getpixel((0, 0)) for line in groups[0].lines], list(range(1, 11)))
+        self.assertTrue(groups[0].lines[0].stem.endswith("_ocr_c002"))
+
+    def test_new_batches_and_dataset_exclude_existing_original_crops(self):
+        document = pymupdf.open()
+        for _ in range(10):
+            document.new_page(width=200, height=100)
+        document.save(self.pdfs / "long.pdf")
+        document.close()
+        (self.pdfs / "renamed.pdf").write_bytes((self.pdfs / "long.pdf").read_bytes())
+        crops = [Image.new("L", (20, 10), index) for index in range(22)]
+        runs = self.root / "runs"
+        with patch("llm_data_generation.claude_batch.extract_lines", return_value=crops), \
+             patch("llm_data_generation.claude_batch.tesseract_has_text", return_value=True):
+            first = prepare_random_groups(self.pdfs, runs / "first", dpi=72, group_count=1, seed=42)
+            Path(first["groups"][0]["source_pdf"]).unlink()
+            second = prepare_random_groups(self.pdfs, runs / "second", dpi=72, group_count=1, seed=42)
+            self.assertNotEqual(first["groups"][0]["source_pdf"], second["groups"][0]["source_pdf"])
+            first_stems = [line["stem"] for line in first["groups"][0]["lines"]]
+            second_stems = [line["stem"] for line in second["groups"][0]["lines"]]
+            self.assertEqual([stem.rsplit("_", 1)[-1] for stem in first_stems],
+                             [f"c{index:03d}" for index in range(1, 11)])
+            self.assertEqual([stem.rsplit("_", 1)[-1] for stem in second_stems],
+                             [f"c{index:03d}" for index in range(11, 21)])
+
+            self.output.mkdir()
+            (self.output / f"{first_stems[0]}.gt.txt").write_text("existing\n", encoding="utf-8")
+            dataset_only = prepare_random_groups(
+                self.pdfs, self.root / "other-runs" / "third", dpi=72, group_count=1,
+                seed=42, output=self.output,
+            )
+            two_groups = prepare_random_groups(
+                self.pdfs, self.root / "isolated" / "batch", dpi=72, group_count=2, seed=42,
+            )
+        dataset_stems = [line["stem"] for line in dataset_only["groups"][0]["lines"]]
+        self.assertEqual([stem.rsplit("_", 1)[-1] for stem in dataset_stems],
+                         [f"c{index:03d}" for index in range(2, 12)])
+        group_lines = [{line["stem"] for line in group["lines"]} for group in two_groups["groups"]]
+        self.assertEqual([len(lines) for lines in group_lines], [10, 10])
+        self.assertTrue(group_lines[0].isdisjoint(group_lines[1]))
+
+    def test_legacy_and_other_dpi_records_conservatively_exclude_the_page(self):
+        document = pymupdf.open()
+        for _ in range(11):
+            document.new_page(width=200, height=100)
+        pdf = self.pdfs / "long.pdf"
+        document.save(pdf)
+        document.close()
+        pdf_hash = hashlib.sha256(pdf.read_bytes()).hexdigest()[:12]
+        crops = [Image.new("L", (20, 10), index) for index in range(10)]
+        for suffix, old_dpi in [("ocr_g001_l001", 72), ("ocr_c001", 144)]:
+            with self.subTest(suffix=suffix):
+                root = self.root / suffix
+                old_run = root / "old"
+                old_run.mkdir(parents=True)
+                stem = f"llm_long-{pdf_hash}-{old_dpi}dpi_p010_{suffix}"
+                (old_run / "merged_batch.json").write_text(
+                    json.dumps({"groups": [{"lines": [{"stem": stem}]}]}), encoding="utf-8"
+                )
+                with patch("llm_data_generation.claude_batch.extract_lines", return_value=crops), \
+                     patch("llm_data_generation.claude_batch.tesseract_has_text", return_value=True):
+                    manifest = prepare_random_groups(self.pdfs, root / "new", dpi=72, group_count=1, seed=42)
+                self.assertEqual(manifest["groups"][0]["page_number"], 11)
+
+    def test_duplicate_check_rejects_unidentifiable_or_incomplete_batches(self):
+        runs = self.root / "runs"
+        old_run = runs / "old"
+        (old_run / "groups").mkdir(parents=True)
+        with self.assertRaisesRegex(ValueError, "no manifest"):
+            prepare_random_groups(self.pdfs, runs / "new", group_count=1)
+        (old_run / "merged_batch.json").write_text(
+            json.dumps({"groups": [{"lines": [{"stem": "llm_unknown_p010_l001"}]}]}),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, "Cannot identify PDF and page"):
+            prepare_random_groups(self.pdfs, runs / "new", group_count=1)
+
+    def test_not_enough_new_groups_leaves_run_available_for_retry(self):
+        document = pymupdf.open()
+        for _ in range(10):
+            document.new_page(width=200, height=100)
+        document.save(self.pdfs / "long.pdf")
+        document.close()
+        crops = [Image.new("L", (20, 10), index) for index in range(10)]
+        run = self.root / "runs" / "new"
+        with patch("llm_data_generation.claude_batch.extract_lines", return_value=crops), \
+             patch("llm_data_generation.claude_batch.tesseract_has_text", return_value=True):
+            with self.assertRaisesRegex(ValueError, "Could only find 1 new groups"):
+                prepare_random_groups(self.pdfs, run, dpi=72, group_count=2, seed=42)
+            self.assertEqual(list(run.iterdir()), [])
+            manifest = prepare_random_groups(self.pdfs, run, dpi=72, group_count=1, seed=42)
+        self.assertEqual(len(manifest["groups"]), 1)
 
     def test_tesseract_text_check_surfaces_errors(self):
         image = Image.new("L", (40, 20), 255)

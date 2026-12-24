@@ -109,6 +109,28 @@ misaligned. The importer also reports failed or missing batch results.
 Review every image/transcription pair before using it for training; structural
 checks do not prove that Claude's text or crop IDs are correct.
 
+Generation checks `merged_batch.json` files in sibling run directories and
+the configured `OUTPUT_FOLDER` for existing lines. New filenames identify the
+PDF by a content-hash prefix, page and original crop number, independent of
+the batch or PDF filename. Keep earlier run folders and dataset files to retain
+this protection; deleted records cannot be checked. Use a new `RUN_DIR` under
+the same parent for each batch, and set that path in all three notebooks.
+An existing complete run is reused instead of regenerated.
+
+Older filenames without original crop numbers, and pages previously generated
+at a different DPI, are excluded at page level. Unidentifiable existing `llm_`
+files must be resolved before generation. Crop numbers assume the same line
+extraction algorithm; changing that algorithm or modifying PDF contents can
+change the identity of a line. Generate batches sequentially, not concurrently.
+If there are not enough new lines to fill the requested groups, generation
+reports an error instead of repeating lines.
+
+For a single-image realtime experiment, use
+[`exp_claude_realtime.ipynb`](../llm_data_generation/exp_claude_realtime.ipynb).
+Edit its image path and prompt; defaults match the merged batch parameters.
+Each request-cell execution calls the billable Message API directly without
+retries and displays the raw response without changing the training dataset.
+
 ## Files
 
 | File | Purpose |
