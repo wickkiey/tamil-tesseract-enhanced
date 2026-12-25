@@ -127,7 +127,11 @@ reports an error instead of repeating lines.
 
 For a single-image realtime experiment, use
 [`exp_claude_realtime.ipynb`](../llm_data_generation/exp_claude_realtime.ipynb).
-Edit its image path and prompt; defaults match the merged batch parameters.
+Edit its image path and prompt. The experiment defaults to a maximum image
+dimension of 3,136 pixels, twice the merged batch limit.
+OpenCV Otsu thresholding cleans gray backgrounds in the preview and request;
+set `CLEAN_BACKGROUND = False` to disable it. Review the preview because
+thresholding can erase faint details. The original crops are unchanged.
 Each request-cell execution calls the billable Message API directly without
 retries and displays the raw response without changing the training dataset.
 

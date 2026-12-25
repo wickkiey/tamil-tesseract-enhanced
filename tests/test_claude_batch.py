@@ -242,7 +242,9 @@ class ClaudeBatchTests(unittest.TestCase):
             "content": [{"type": "text", "text": "test transcription"}],
         }
         image_path = self.root / "experiment.png"
-        Image.new("L", (4000, 1000), 255).save(image_path)
+        image = Image.new("L", (4000, 1000), 185)
+        image.paste(0, (1000, 100, 2000, 500))
+        image.save(image_path)
         original = image_path.read_bytes()
         namespace = {}
         with patch.dict("os.environ", {"ANTHROPIC_API_KEY": "test-key"}), \
@@ -251,13 +253,27 @@ class ClaudeBatchTests(unittest.TestCase):
             exec(cells["experiment-config"], namespace)
             namespace["IMAGE_PATH"] = image_path
             namespace["PROMPT"] = "Transcribe the image"
+            exec(cells["experiment-preview"], namespace)
+            preview = namespace["image"].copy()
             exec(cells["experiment-request"], namespace)
             self.assertEqual(post.call_args.args[0], "https://api.anthropic.com/v1/messages")
             payload = post.call_args.kwargs["json"]
             self.assertNotIn("temperature", payload)
+            image_data = payload["messages"][0]["content"][0]["source"]["data"]
+            with Image.open(io.BytesIO(base64.b64decode(image_data))) as sent:
+                self.assertEqual(sent.size, (3136, 784))
+                self.assertEqual(sent.tobytes(), preview.tobytes())
+                self.assertEqual(sent.getpixel((100, 100)), 255)
+                self.assertEqual(sent.getpixel((1000, 200)), 0)
+            namespace["IMAGE_MAX_DIMENSION"] = 1568
+            namespace["CLEAN_BACKGROUND"] = False
             namespace["TEMPERATURE"] = 0
             exec(cells["experiment-request"], namespace)
             self.assertEqual(post.call_args.kwargs["json"]["temperature"], 0)
+            image_data = post.call_args.kwargs["json"]["messages"][0]["content"][0]["source"]["data"]
+            with Image.open(io.BytesIO(base64.b64decode(image_data))) as sent:
+                self.assertEqual(sent.size, (1568, 392))
+                self.assertEqual(sent.getpixel((100, 100)), 185)
             response.raise_for_status.side_effect = requests.HTTPError("invalid request")
             with self.assertRaises(requests.HTTPError):
                 exec(cells["experiment-request"], namespace)
