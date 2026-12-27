@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import csv
 import hashlib
 import io
 import json
@@ -15,11 +16,12 @@ from dataclasses import dataclass
 from typing import Iterator
 
 import pymupdf
+import numpy as np
 import requests
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 from data_generation.common import normalized, write_json
-from data_generation.label_helpers import extract_lines
+from data_generation.label_helpers import extract_lines, otsu_threshold
 from data_generation.split_dataset import source_id
 from llm_data_generation.generate import Line
 
@@ -175,6 +177,64 @@ def tesseract_has_text(image: Image.Image) -> bool:
     return bool(result.stdout.decode("utf-8", errors="replace").strip())
 
 
+def otsu_line_crops(image: Image.Image, dpi: int) -> list[Image.Image]:
+    """Normalize uneven paper, binarize it, and detect line boxes with Tesseract."""
+    gray = image.convert("L")
+    pixels = np.asarray(gray, dtype=np.float32)
+    background = np.asarray(gray.filter(ImageFilter.GaussianBlur(radius=max(1, dpi * 0.05))),
+                            dtype=np.float32)
+    normalized = np.clip(pixels * 255 / np.maximum(background, 1), 0, 255).astype(np.uint8)
+    threshold = otsu_threshold(normalized)
+    binary = Image.fromarray(np.where(normalized <= threshold, 0, 255).astype(np.uint8))
+    buffer = io.BytesIO()
+    binary.save(buffer, format="PNG")
+    result = subprocess.run(
+        ["tesseract", "stdin", "stdout", "-l", "tam", "--psm", "3", "tsv"],
+        input=buffer.getvalue(), capture_output=True,
+    )
+    if result.returncode:
+        raise RuntimeError(result.stderr.decode("utf-8", errors="replace").strip() or "Tesseract failed")
+    reader = csv.DictReader(io.StringIO(result.stdout.decode("utf-8", errors="replace")),
+                            delimiter="\t")
+    required = {"level", "left", "top", "width", "height"}
+    if reader.fieldnames is None or not required.issubset(reader.fieldnames):
+        raise ValueError("Tesseract returned invalid TSV line data")
+    boxes: list[tuple[int, int, int, int]] = []
+    for row in reader:
+        if row["level"] != "4":
+            continue
+        x, y, width, height = (int(row[key]) for key in ("left", "top", "width", "height"))
+        if width <= 0 or height <= 0 or x < 0 or y < 0 or x + width > binary.width or y + height > binary.height:
+            raise ValueError("Tesseract returned an invalid line box")
+        box = (x, y, x + width, y + height)
+        if any(
+            max(0, min(box[2], old[2]) - max(box[0], old[0]))
+            * max(0, min(box[3], old[3]) - max(box[1], old[1]))
+            > 0.5 * min(width * height, (old[2] - old[0]) * (old[3] - old[1]))
+            for old in boxes
+        ):
+            continue
+        boxes.append(box)
+    boxes.sort(key=lambda box: (box[1], box[0]))
+    crops = []
+    for x1, y1, x2, y2 in boxes:
+        center = (y1 + y2) / 2
+        top, bottom = max(0, y1 - 4), min(binary.height, y2 + 4)
+        for left, other_top, right, other_bottom in boxes:
+            if left >= x2 or right <= x1:
+                continue
+            other_center = (other_top + other_bottom) / 2
+            midpoint = int((center + other_center) / 2)
+            if other_center < center:
+                top = max(top, midpoint)
+            elif other_center > center:
+                bottom = min(bottom, midpoint)
+        if bottom <= top:
+            raise ValueError("Tesseract returned overlapping line boxes with no usable height")
+        crops.append(binary.crop((max(0, x1 - 4), top, min(binary.width, x2 + 4), bottom)))
+    return crops
+
+
 def random_page_groups(folder: Path, dpi: int = 300, group_count: int = 10,
                        lines_per_group: int = 10, seed: int | None = None,
                        existing: ExistingLines | None = None) -> Iterator[BatchGroup]:
@@ -240,15 +300,37 @@ def random_page_groups(folder: Path, dpi: int = 300, group_count: int = 10,
                     rejected += 1
             if rejected:
                 print(f"Skipped {rejected} crop(s) without Tesseract text in {source}, page {page_number}")
+            fallback = False
+            if lines_per_group == 10 and (len(selected) < 4 or rejected > 6):
+                if used:
+                    print(f"Skipping black-and-white retry for {source}, page {page_number}: "
+                          "existing crops prevent safe deduplication")
+                else:
+                    print(f"Retrying {source}, page {page_number} with black-and-white line detection")
+                    fallback_selected = []
+                    for crop_number, crop in enumerate(otsu_line_crops(page_image, dpi), 1):
+                        if tesseract_has_text(crop):
+                            fallback_selected.append((crop_number, crop))
+                            if len(fallback_selected) == lines_per_group:
+                                break
+                    if len(fallback_selected) == lines_per_group:
+                        selected = fallback_selected
+                        fallback = True
+                    else:
+                        print(f"Black-and-white retry found only {len(fallback_selected)} usable crops "
+                              f"in {source}, page {page_number}")
             if len(selected) < lines_per_group:
                 print(f"Skipping {source}, page {page_number}: only {len(selected)} crops with Tesseract text")
                 continue
-            used.update((dpi, crop_number) for crop_number, _ in selected)
-            existing[page_key] = used
+            if fallback:
+                existing[page_key] = None
+            else:
+                used.update((dpi, crop_number) for crop_number, _ in selected)
+                existing[page_key] = used
             group_number = produced + 1
             stem_lines = [
                 Line(
-                    f"llm_{source}_p{page_number:03d}_ocr_c{crop_number:03d}",
+                    f"llm_{source}_p{page_number:03d}_ocr_{'bw_' if fallback else ''}c{crop_number:03d}",
                     image,
                 )
                 for crop_number, image in selected

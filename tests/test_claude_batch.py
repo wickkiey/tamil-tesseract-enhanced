@@ -16,7 +16,7 @@ from llm_data_generation.claude_batch import (
     available_run_dir, batch_status, claude_image, download_results, import_results, prepare_images,
     prepare_random_groups, submit_batch, submit_merged_batch, import_merged_results,
     merged_batch_status, download_merged_results, merge_line_images, parse_merged_response, random_page_groups,
-    tesseract_has_text, token_usage,
+    otsu_line_crops, tesseract_has_text, token_usage,
 )
 from llm_data_generation.generate import Line
 
@@ -305,6 +305,76 @@ class ClaudeBatchTests(unittest.TestCase):
         self.assertEqual(groups[0].page_number, 10)
         self.assertEqual([line.image.getpixel((0, 0)) for line in groups[0].lines], list(range(1, 11)))
         self.assertTrue(groups[0].lines[0].stem.endswith("_ocr_c002"))
+
+    def test_otsu_line_crops_binarizes_and_discards_duplicate_boxes(self):
+        image = Image.new("L", (100, 60), 180)
+        for x in range(10, 70):
+            for y in range(10, 20):
+                image.putpixel((x, y), 30)
+        tsv = ("level\tleft\ttop\twidth\theight\n"
+               "4\t10\t10\t60\t10\n"
+               "4\t11\t10\t59\t10\n"
+               "4\t10\t35\t60\t10\n")
+        response = Mock(returncode=0, stdout=tsv.encode(), stderr=b"")
+        with patch("llm_data_generation.claude_batch.subprocess.run", return_value=response) as run:
+            crops = otsu_line_crops(image, 300)
+        self.assertEqual(len(crops), 2)
+        with Image.open(io.BytesIO(run.call_args.kwargs["input"])) as processed:
+            self.assertEqual({value for _, value in processed.getcolors()}, {0, 255})
+        self.assertEqual({value for _, value in crops[0].getcolors()}, {0, 255})
+        response.stdout = b"invalid\n"
+        with patch("llm_data_generation.claude_batch.subprocess.run", return_value=response):
+            with self.assertRaisesRegex(ValueError, "invalid TSV"):
+                otsu_line_crops(image, 300)
+
+    def test_black_and_white_fallback_saves_and_excludes_page(self):
+        document = pymupdf.open()
+        for _ in range(10):
+            document.new_page(width=200, height=100)
+        document.save(self.pdfs / "long.pdf")
+        document.close()
+        original = [Image.new("L", (20, 10), 120)]
+        binary = [Image.new("L", (20, 10), 0 if i % 2 else 255) for i in range(10)]
+        runs = self.root / "fallback-runs"
+        with patch("llm_data_generation.claude_batch.extract_lines", return_value=original), \
+             patch("llm_data_generation.claude_batch.otsu_line_crops", return_value=binary) as fallback, \
+             patch("llm_data_generation.claude_batch.tesseract_has_text", return_value=True):
+            manifest = prepare_random_groups(self.pdfs, runs / "first", dpi=72, group_count=1)
+            self.assertEqual(fallback.call_count, 1)
+            with self.assertRaisesRegex(ValueError, "Could only find 0 new groups"):
+                prepare_random_groups(self.pdfs, runs / "second", dpi=72, group_count=1)
+            self.assertEqual(fallback.call_count, 1)
+        lines = manifest["groups"][0]["lines"]
+        self.assertEqual(len(lines), 10)
+        self.assertTrue(all("_ocr_bw_c" in line["stem"] for line in lines))
+        with Image.open(runs / "first" / lines[0]["path"]) as saved:
+            self.assertEqual(saved.getpixel((0, 0)), 255)
+
+    def test_otsu_line_crops_separates_overlapping_line_boxes(self):
+        image = Image.new("L", (100, 60), 255)
+        tsv = ("level\tleft\ttop\twidth\theight\n"
+               "4\t10\t10\t60\t20\n"
+               "4\t10\t25\t60\t20\n")
+        response = Mock(returncode=0, stdout=tsv.encode(), stderr=b"")
+        with patch("llm_data_generation.claude_batch.subprocess.run", return_value=response):
+            crops = otsu_line_crops(image, 300)
+        self.assertEqual([crop.height for crop in crops], [21, 22])
+
+    def test_fallback_after_seven_rejections_retains_originals_if_retry_fails(self):
+        document = pymupdf.open()
+        for _ in range(10):
+            document.new_page(width=200, height=100)
+        document.save(self.pdfs / "long.pdf")
+        document.close()
+        crops = [Image.new("L", (20, 10), index) for index in range(17)]
+        with patch("llm_data_generation.claude_batch.extract_lines", return_value=crops), \
+             patch("llm_data_generation.claude_batch.otsu_line_crops", return_value=[]) as fallback, \
+             patch("llm_data_generation.claude_batch.tesseract_has_text",
+                   side_effect=[False] * 7 + [True] * 10):
+            groups = list(random_page_groups(self.pdfs, dpi=72, group_count=1))
+        fallback.assert_called_once()
+        self.assertEqual([line.image.getpixel((0, 0)) for line in groups[0].lines], list(range(7, 17)))
+        self.assertTrue(groups[0].lines[0].stem.endswith("_ocr_c008"))
 
     def test_new_batches_and_dataset_exclude_existing_original_crops(self):
         document = pymupdf.open()
