@@ -14,12 +14,13 @@ import requests
 
 from data_generation.split_dataset import discover
 from llm_data_generation.claude_batch import (
-    available_run_dir, batch_status, claude_image, download_results, import_results, prepare_images,
+    available_run_dir, batch_status, claude_image, download_results, existing_batch_lines, import_results, prepare_images,
     prepare_random_groups, submit_batch, submit_merged_batch, import_merged_results,
     merged_batch_status, download_merged_results, merge_line_images, parse_merged_response, random_page_groups,
     otsu_line_crops, tesseract_has_text, tesseract_line_confidence, token_usage,
 )
 from llm_data_generation.generate import Line
+from llm_data_generation.review import pending_items, review_batch
 
 
 class ClaudeBatchTests(unittest.TestCase):
@@ -84,6 +85,27 @@ class ClaudeBatchTests(unittest.TestCase):
         next(self.output.glob("*.gt.txt")).write_text("edited\n", encoding="utf-8")
         with self.assertRaises(FileExistsError):
             import_results(self.run, self.output)
+
+    def test_import_does_not_restore_reviewed_or_rejected_lines(self):
+        self.submit()
+        self.write_results([self.success("line_000000", "first"),
+                            self.success("line_000001", "second")])
+        self.assertEqual(import_results(self.run, self.output), (2, []))
+        items = pending_items(self.output)
+        review_batch(self.output, self.root / "labelled", self.root / "rejected", items,
+                     {item.stem: "corrected" for item in items}, {items[1].stem})
+        self.assertEqual(import_results(self.run, self.output), (0, []))
+        self.assertEqual(pending_items(self.output), [])
+
+    def test_batch_generation_deduplicates_approved_lines(self):
+        self.output.mkdir()
+        stem = "llm_book-deadbeef0001-300dpi_p013_ocr_c003"
+        Image.new("L", (20, 10), 255).save(self.output / f"{stem}.png")
+        (self.output / f"{stem}.gt.txt").write_text("text\n", encoding="utf-8")
+        item = pending_items(self.output)[0]
+        review_batch(self.output, self.root / "labelled", self.root / "rejected",
+                     [item], {stem: "corrected"}, set())
+        self.assertEqual(existing_batch_lines(self.root / "new", self.output)[("deadbeef0001", 13)], {(300, 3)})
 
     def test_errors_and_incomplete_results(self):
         self.submit()
@@ -446,6 +468,11 @@ class ClaudeBatchTests(unittest.TestCase):
         (run_dir / "merged_results.jsonl").write_text(json.dumps(result) + "\n", encoding="utf-8")
         saved, errors = import_merged_results(run_dir, self.output)
         self.assertEqual((saved, errors), (5, []))
+        first = pending_items(self.output)[0]
+        review_batch(self.output, self.root / "labelled", self.root / "rejected",
+                     [first], {first.stem: "corrected"}, set())
+        self.assertEqual(import_merged_results(run_dir, self.output), (0, []))
+        self.assertEqual(len(pending_items(self.output)), 4)
 
     def test_haiku_report_accounts_for_server_resize(self):
         from llm_data_generation.claude_batch_report import _haiku_image_size, _visual_tokens

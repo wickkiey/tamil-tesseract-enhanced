@@ -18,7 +18,7 @@ Adjust absolute paths if you move the project.
 | `assets/provenance.json` | Download URLs, licenses and hashes |
 | `data/synthetic/` | Synthetic `s_*` line pairs and `meta/` generation details |
 | `data/labelled/` | Human-labelled `l_*` line pairs |
-| `data/llm/` | Claude-labelled `llm_*` line pairs |
+| `data/llm/` | Pending Claude-labelled `llm_*` line pairs and review records |
 | `artifacts/dataset` | Train/val/test dataset written by `python -m data_generation split` |
 | `artifacts/model`, `artifacts/evaluation` | Default training and evaluation outputs |
 | `artifacts/improve`, `artifacts/releases`, `artifacts/run` | Improve iterations, promoted models, one-command runs |
@@ -80,7 +80,7 @@ Typical workflow:
 python -m data_generation setup
 python -m data_generation synthetic            # data/synthetic/s_*
 python -m data_generation label                # data/labelled/l_<source>_pNNN_lNNN
-python -m data_generation split                # data/ + Claude pairs -> artifacts/dataset
+python -m data_generation split                # synthetic + labelled -> artifacts/dataset
 python -m train train --dataset artifacts/dataset
 python -m train evaluate
 ```
@@ -199,8 +199,10 @@ New output characters need charset expansion, which is not implemented.
 
 ### D. Dataset versions versus a fixed benchmark
 
-`python -m data_generation split` reads `data/synthetic/`, `data/labelled/` and,
-by default, reviewed `llm_*` pairs from `data/llm/`. It writes
+`python -m data_generation split` reads `data/synthetic/` and `data/labelled/`.
+Review pending `data/llm/` pairs with
+`streamlit run llm_data_generation/review_app.py`; approved lines move to
+`data/labelled/` and rejected pairs go to `data/rejected/`. It writes
 `artifacts/dataset/{train,val,test}` plus `manifest.json` and `split.json`:
 
 ```bash
@@ -213,11 +215,9 @@ page form one group and always land in the same split, so all font/noise variant
 of the same text stay together. Fonts are shared across splits. Each group's split
 comes from a seeded hash of the group, so adding data never moves existing groups.
 The three built-in diagnostic lines are pinned to train, val and test respectively.
-Use `--include synthetic labelled` to exclude LLM pairs and `--overwrite` to replace
-an existing split dataset. The additional LLM folder is configured by `[paths]
-llm_data_dir` in `data_generation/config.toml` or overridden with `--llm-data`.
-When `--data` selects a different standalone folder, add `--llm-data` explicitly
-to include a second source. Review machine-generated labels before training.
+Use `--overwrite` to replace an existing split dataset. Training rejects datasets
+containing unreviewed `llm_` lines, including older splits. Create a new split
+after approval; existing datasets and trained models are not updated automatically.
 
 Changing `--seed` or the ratios reshuffles which groups land in val/test. Therefore:
 
@@ -289,7 +289,8 @@ What happens:
 
 1. Validate manifest, hashes, and split integrity.
 2. Extract the base model's floating-point LSTM and existing charset.
-3. Reject training text outside that charset.
+3. Normalize compatible punctuation, skip train/validation lines still containing
+   unsupported characters, and record changes in `charset_cleaning.json`.
 4. Generate `.box` and `.lstmf` files for train/validation only.
 5. Fine-tune with validation samples; test samples are excluded.
 6. Score produced checkpoint candidates with `lstmeval`.
@@ -301,7 +302,11 @@ The runtime model for the mixed example is:
 artifacts/mixed-v1/model/tam_historical_v1.traineddata
 ```
 
-Also preserve `training.json`, `training.log`, checkpoint scores, dataset
+The original labels and test split remain unchanged; evaluation uses the original
+text, so unsupported characters can still count as recognition errors. Cleaning
+fails if it would cause cross-split text leakage or leave train/validation empty.
+
+Also preserve `training.json`, `training.log`, `charset_cleaning.json`, checkpoint scores, dataset
 manifest, provenance and licenses. The original model is not overwritten.
 
 `--iterations` is a training limit, not an accuracy promise. Early stopping can

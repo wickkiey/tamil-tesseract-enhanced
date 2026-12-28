@@ -18,7 +18,7 @@ Data comes first:
 python -m data_generation setup        # fonts + base model into assets/
 python -m data_generation synthetic    # data/synthetic/s_*
 python -m data_generation label        # data/labelled/l_* (Streamlit)
-python -m data_generation split        # data/ + Claude pairs -> artifacts/dataset
+python -m data_generation split        # synthetic + labelled -> artifacts/dataset
 python -m train train --dataset artifacts/dataset
 ```
 
@@ -44,10 +44,9 @@ Relative paths are resolved against the repository root; every output goes to
 | `[promote]` | `output`, `history`, `metric`, `labeling_config` |
 | `[run]` | `output` |
 
-`run` splits `data/` and the configured Claude folder using the `[paths]` and
-`[split]` settings of `data_config` (`data_generation/config.toml`). `improve`
-does the same by default; an explicit `--data` selects a standalone source
-without automatically adding the configured Claude folder.
+`run` and `improve` split synthetic and labelled sources using the settings of
+`data_config` (`data_generation/config.toml`). Review LLM pairs first; approved
+pairs become labelled data. Training rejects datasets containing `llm_` pairs.
 
 ## Requirements
 
@@ -92,6 +91,15 @@ contain `manifest.json` and non-empty train, val and test splits). Training writ
 `.box`/`.lstmf` files next to the dataset images, never into `data/`. The output
 folder must be new or empty; it holds the model, `training.json` (settings, hashes,
 selected checkpoint) and `training.log`.
+
+Before generating boxes, training normalizes unsupported curly quotes and en/em
+dashes to their straight equivalents when the base model supports them. It skips
+train/validation lines with any remaining unsupported characters and writes
+`charset_cleaning.json` in the output with the affected IDs and characters.
+Original transcriptions and the held-out test split are unchanged. Evaluation
+therefore still measures against the original text, including unsupported
+characters. Cleaning stops if it would make identical text cross split boundaries
+or leave train or validation empty.
 
 ## Evaluate
 

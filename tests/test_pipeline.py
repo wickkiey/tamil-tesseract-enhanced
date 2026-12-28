@@ -109,6 +109,42 @@ class CheckpointPruneTests(unittest.TestCase):
                              sorted(p.name for _, p in kept))
 
 
+class CharsetCleaningTests(unittest.TestCase):
+    def test_normalizes_punctuation_skips_unsupported_and_preserves_labels(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            helper = DatasetTests()
+            normalized_sample = helper.sample(root, "a", "அ—ஆ", "train", "page1")
+            skipped_sample = helper.sample(root, "b", "அௌ", "train", "page2")
+            test_sample = helper.sample(root, "c", "ஆ—அ", "test", "page3")
+            supported = set("அஆ- ")
+            labels, changes = training.prepare_labels(root, [normalized_sample, skipped_sample, test_sample], supported)
+            self.assertEqual(labels, {"a": "அ-ஆ"})
+            self.assertEqual(changes, [
+                {"sample_id": "a", "split": "train", "action": "normalized", "replacements": {"—": "-"}},
+                {"sample_id": "b", "split": "train", "action": "skipped", "unsupported": ["ௌ"]},
+            ])
+            self.assertEqual((root / normalized_sample.gt).read_text(encoding="utf-8"), "அ—ஆ\n")
+            self.assertEqual((root / test_sample.gt).read_text(encoding="utf-8"), "ஆ—அ\n")
+
+    def test_skips_when_replacement_is_not_in_charset(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sample = DatasetTests().sample(root, "a", "அ—ஆ", "val", "page1")
+            labels, changes = training.prepare_labels(root, [sample], set("அஆ "))
+            self.assertEqual(labels, {})
+            self.assertEqual(changes[0]["unsupported"], ["—"])
+
+    def test_rejects_leakage_created_by_normalization(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            helper = DatasetTests()
+            train_sample = helper.sample(root, "a", "அ—ஆ", "train", "page1")
+            test_sample = helper.sample(root, "b", "அ-ஆ", "test", "page2")
+            with self.assertRaisesRegex(ValueError, "text leakage"):
+                training.prepare_labels(root, [train_sample, test_sample], set("அஆ- "))
+
+
 class DatasetTests(unittest.TestCase):
     def sample(self, root, identifier, text, split, source):
         image = root / (identifier + ".png")
@@ -213,6 +249,28 @@ class SplitDatasetTests(unittest.TestCase):
             metadata = json.loads((output / "split.json").read_text(encoding="utf-8"))
             self.assertEqual({kind: sum(counts.values()) for kind, counts in metadata["by_kind"].items()},
                              {"synthetic": 80, "labelled": 20, "llm": 1})
+
+    def test_approved_llm_pair_joins_labelled_split(self):
+        from llm_data_generation import review
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            data = self.make_data(root)
+            llm = data / "llm"
+            stem = "llm_book1_p001_l099"
+            write_line(llm, stem, "original")
+            write_line(llm, "llm_book1_p002_l099", "unreviewed")
+            item = next(item for item in review.pending_items(llm) if item.stem == stem)
+            review.review_batch(llm, data / "labelled", data / "rejected", [item],
+                                {stem: "corrected"}, set())
+            cfg = self.split_config(root, data, llm)
+            cfg.data["split"]["include"] = ["synthetic", "labelled"]
+            _, samples = data_cli.split_with_config(cfg, output=root / "reviewed")
+            by_id = {sample.sample_id: sample for sample in samples}
+            self.assertIn("l_book1_p001_l099", by_id)
+            self.assertNotIn("llm_book1_p002_l099", by_id)
+            self.assertEqual(by_id["l_book1_p001_l099"].split,
+                             by_id[dataset.label_stem("book1", 1, 1)].split)
 
     def test_synthetic_default_and_explicit_output_folders(self):
         cfg = Config.load()

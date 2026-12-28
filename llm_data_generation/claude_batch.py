@@ -24,6 +24,7 @@ from data_generation.common import normalized, write_json
 from data_generation.label_helpers import extract_lines, otsu_threshold, parse_confidence
 from data_generation.split_dataset import source_id
 from llm_data_generation.generate import Line
+from llm_data_generation.review import REVIEW_DIR, read_review_record
 
 API_URL = "https://api.anthropic.com/v1/messages/batches"
 PROMPT = (
@@ -125,6 +126,11 @@ def existing_batch_lines(run_dir: Path, output: Path | None) -> ExistingLines:
             else:
                 continue
             _record_existing_line(existing, stem, output)
+        history = output / REVIEW_DIR
+        if history.is_dir():
+            for record in history.glob("llm_*.json"):
+                read_review_record(output, record.stem)
+                _record_existing_line(existing, record.stem, record)
     return existing
 
 
@@ -449,6 +455,9 @@ def prepare_images(pdf_folder: Path, run_dir: Path, dpi: int = 300, start_page: 
     count = skipped = 0
     for line in pdf_lines(pdf_folder, dpi=dpi, start_page=start_page):
         if output is not None:
+            if read_review_record(output, line.stem) is not None:
+                skipped += 1
+                continue
             image_exists = (output / f"{line.stem}.png").exists()
             text_exists = (output / f"{line.stem}.gt.txt").exists()
             if image_exists != text_exists:
@@ -886,6 +895,11 @@ def import_results(run_dir: Path, output: Path) -> tuple[int, list[str]]:
         data = image.read_bytes()
         if hashlib.sha256(data).hexdigest() != item["sha256"]:
             raise ValueError(f"Prepared image changed since submission: {image}")
+        record = read_review_record(output, item["stem"])
+        if record is not None:
+            if record["image_sha256"] != item["sha256"]:
+                raise ValueError(f"Reviewed image differs from submitted image: {item['stem']}")
+            continue
         image_path = output / image.name
         text_path = output / f"{item['stem']}.gt.txt"
         if image_path.exists() or text_path.exists():
@@ -1026,6 +1040,11 @@ def import_merged_results(run_dir: Path, output: Path) -> tuple[int, list[str]]:
                 raise FileNotFoundError(f"Prepared line image not found: {line_path}")
             if hashlib.sha256(line_path.read_bytes()).hexdigest() != line_info["sha256"]:
                 raise ValueError(f"Prepared line image changed: {line_path}")
+            record = read_review_record(output, line_info["stem"])
+            if record is not None:
+                if record["image_sha256"] != line_info["sha256"]:
+                    raise ValueError(f"Reviewed image differs from submitted image: {line_info['stem']}")
+                continue
             image_path = output / f"{line_info['stem']}.png"
             text_path = output / f"{line_info['stem']}.gt.txt"
             text = transcriptions[line_id]

@@ -17,7 +17,10 @@ config file, [`train/config.toml`](train/config.toml). **See
 [train/README.md](train/README.md)** for a short run section for each stage.
 
 Original synthetic `s_*`, human-labelled `l_*`, and Claude `llm_*` line pairs
-live in `data/synthetic/`, `data/labelled/`, and `data/llm/`, respectively. Generated
+live in `data/synthetic/`, `data/labelled/`, and `data/llm/`, respectively.
+Review Claude lines with `streamlit run llm_data_generation/review_app.py`;
+approved pairs become `l_*` labels. Only synthetic and labelled pairs are used
+by default, and training rejects datasets containing unreviewed `llm_*` pairs. Generated
 outputs (split datasets, models, evaluations, improve iterations, releases) go
 to `artifacts/`.
 
@@ -95,7 +98,7 @@ preserve your assets and provenance for reproducibility.
 
 ## One-command complete flow
 
-`python -m train run` splits `data/` and the configured Claude folder (using
+`python -m train run` splits synthetic and labelled sources (using
 `data_generation/config.toml`), trains and evaluates in one go. It does not
 download assets or generate data, so create the data first. Small smoke test:
 
@@ -221,6 +224,10 @@ only one kind, and `--overwrite` to replace an existing split dataset.
 The native training stage uses standard whole-line LSTM boxes and the explicit
 [training config](train/lstm.train). Training lists use LF, not Windows CRLF:
 native `lstmtraining` otherwise includes the CR in the filename.
+Unsupported curly quotes and en/em dashes are normalized when compatible with the
+base charset; train/validation lines with other unsupported characters are skipped.
+See `charset_cleaning.json` in the model output. Source labels and test evaluation
+text remain unchanged.
 
 The original model's full unicharset, recoder and dictionaries are retained. Only
 the LSTM is adapted. Use the provided `tessdata_best` floating-point model, not an

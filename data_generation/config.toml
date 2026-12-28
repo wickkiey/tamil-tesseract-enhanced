@@ -8,7 +8,7 @@
 assets_dir = "assets"                         # fonts + base model are downloaded here by `setup`
 profiles = "data_generation/profiles.json"    # font profiles (font file, OpenType features, category)
 data_dir = "data"                             # root containing synthetic/ and labelled/
-llm_data_dir = "data/llm"                    # optional folder of reviewed llm_* pairs; "" disables it
+llm_data_dir = "data/llm"                    # pending LLM pairs; excluded by default until reviewed
 
 [synthetic]
 corpus = ""                        # UTF-8 file, one Tamil line per row; "" = built-in starter corpus
@@ -27,4 +27,4 @@ output = "artifacts/dataset"       # created by `split`; pass it to `python -m t
 val_ratio = 0.1                    # share of text/page groups held out for validation
 test_ratio = 0.1                   # share of text/page groups held out for testing
 seed = 42                          # changing the seed reshuffles which groups land in val/test
-include = ["synthetic", "labelled", "llm"]
+include = ["synthetic", "labelled"]
