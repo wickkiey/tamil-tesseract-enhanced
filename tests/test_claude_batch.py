@@ -16,7 +16,7 @@ from llm_data_generation.claude_batch import (
     available_run_dir, batch_status, claude_image, download_results, import_results, prepare_images,
     prepare_random_groups, submit_batch, submit_merged_batch, import_merged_results,
     merged_batch_status, download_merged_results, merge_line_images, parse_merged_response, random_page_groups,
-    otsu_line_crops, tesseract_has_text, token_usage,
+    otsu_line_crops, tesseract_has_text, tesseract_line_confidence, token_usage,
 )
 from llm_data_generation.generate import Line
 
@@ -290,7 +290,7 @@ class ClaudeBatchTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Missing transcription for line 2"):
             parse_merged_response(json.dumps({"lines": [{"id": 1, "text": "one"}]}))
 
-    def test_random_groups_exclude_crops_without_tesseract_text(self):
+    def test_random_groups_replace_crops_below_confidence_threshold(self):
         document = pymupdf.open()
         for _ in range(10):
             document.new_page(width=200, height=100)
@@ -298,8 +298,8 @@ class ClaudeBatchTests(unittest.TestCase):
         document.close()
         crops = [Image.new("L", (20, 10), index) for index in range(11)]
         with patch("llm_data_generation.claude_batch.extract_lines", return_value=crops), \
-             patch("llm_data_generation.claude_batch.tesseract_has_text",
-                   side_effect=[False] + [True] * 10) as ocr:
+             patch("llm_data_generation.claude_batch.tesseract_line_confidence",
+                   side_effect=[39.9] + [40.0] * 10) as ocr:
             groups = list(random_page_groups(self.pdfs, dpi=72, group_count=1, seed=42))
         self.assertEqual(ocr.call_count, 11)
         self.assertEqual(groups[0].page_number, 10)
@@ -338,7 +338,7 @@ class ClaudeBatchTests(unittest.TestCase):
         runs = self.root / "fallback-runs"
         with patch("llm_data_generation.claude_batch.extract_lines", return_value=original), \
              patch("llm_data_generation.claude_batch.otsu_line_crops", return_value=binary) as fallback, \
-             patch("llm_data_generation.claude_batch.tesseract_has_text", return_value=True):
+             patch("llm_data_generation.claude_batch.tesseract_line_confidence", return_value=80.0):
             manifest = prepare_random_groups(self.pdfs, runs / "first", dpi=72, group_count=1)
             self.assertEqual(fallback.call_count, 1)
             with self.assertRaisesRegex(ValueError, "Could only find 0 new groups"):
@@ -369,8 +369,8 @@ class ClaudeBatchTests(unittest.TestCase):
         crops = [Image.new("L", (20, 10), index) for index in range(17)]
         with patch("llm_data_generation.claude_batch.extract_lines", return_value=crops), \
              patch("llm_data_generation.claude_batch.otsu_line_crops", return_value=[]) as fallback, \
-             patch("llm_data_generation.claude_batch.tesseract_has_text",
-                   side_effect=[False] * 7 + [True] * 10):
+             patch("llm_data_generation.claude_batch.tesseract_line_confidence",
+                   side_effect=[39.0] * 7 + [80.0] * 10):
             groups = list(random_page_groups(self.pdfs, dpi=72, group_count=1))
         fallback.assert_called_once()
         self.assertEqual([line.image.getpixel((0, 0)) for line in groups[0].lines], list(range(7, 17)))
@@ -386,7 +386,7 @@ class ClaudeBatchTests(unittest.TestCase):
         crops = [Image.new("L", (20, 10), index) for index in range(22)]
         runs = self.root / "runs"
         with patch("llm_data_generation.claude_batch.extract_lines", return_value=crops), \
-             patch("llm_data_generation.claude_batch.tesseract_has_text", return_value=True):
+             patch("llm_data_generation.claude_batch.tesseract_line_confidence", return_value=80.0):
             first = prepare_random_groups(self.pdfs, runs / "first", dpi=72, group_count=1, seed=42)
             Path(first["groups"][0]["source_pdf"]).unlink()
             second = prepare_random_groups(self.pdfs, runs / "second", dpi=72, group_count=1, seed=42)
@@ -433,7 +433,7 @@ class ClaudeBatchTests(unittest.TestCase):
                     json.dumps({"groups": [{"lines": [{"stem": stem}]}]}), encoding="utf-8"
                 )
                 with patch("llm_data_generation.claude_batch.extract_lines", return_value=crops), \
-                     patch("llm_data_generation.claude_batch.tesseract_has_text", return_value=True):
+                     patch("llm_data_generation.claude_batch.tesseract_line_confidence", return_value=80.0):
                     manifest = prepare_random_groups(self.pdfs, root / "new", dpi=72, group_count=1, seed=42)
                 self.assertEqual(manifest["groups"][0]["page_number"], 11)
 
@@ -459,7 +459,7 @@ class ClaudeBatchTests(unittest.TestCase):
         crops = [Image.new("L", (20, 10), index) for index in range(10)]
         run = self.root / "runs" / "new"
         with patch("llm_data_generation.claude_batch.extract_lines", return_value=crops), \
-             patch("llm_data_generation.claude_batch.tesseract_has_text", return_value=True):
+             patch("llm_data_generation.claude_batch.tesseract_line_confidence", return_value=80.0):
             with self.assertRaisesRegex(ValueError, "Could only find 1 new groups"):
                 prepare_random_groups(self.pdfs, run, dpi=72, group_count=2, seed=42)
             self.assertEqual(list(run.iterdir()), [])
@@ -476,6 +476,40 @@ class ClaudeBatchTests(unittest.TestCase):
         with patch("llm_data_generation.claude_batch.subprocess.run", return_value=failed):
             with self.assertRaisesRegex(RuntimeError, "Tamil model missing"):
                 tesseract_has_text(image)
+
+    def test_tesseract_line_confidence_returns_weighted_tsv_score(self):
+        image = Image.new("L", (40, 20), 255)
+        header = (
+            "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\t"
+            "width\theight\tconf\ttext\n"
+        )
+        response = Mock(
+            returncode=0,
+            stdout=(header + "5\t1\t1\t1\t1\t1\t0\t0\t30\t20\t39.5\tTamil\n").encode(),
+            stderr=b"",
+        )
+        with patch("llm_data_generation.claude_batch.subprocess.run", return_value=response) as run:
+            self.assertEqual(tesseract_line_confidence(image), 39.5)
+        self.assertEqual(run.call_args.args[0][-3:], ["--psm", "3", "tsv"])
+
+        response.stdout = (
+            header
+            + "5\t1\t1\t1\t1\t1\t0\t0\t30\t20\t80\tword one\n"
+            + "5\t1\t1\t1\t2\t2\t0\t20\t30\t20\t80\tword two\n"
+        ).encode()
+        with patch("llm_data_generation.claude_batch.subprocess.run", return_value=response):
+            self.assertIsNone(tesseract_line_confidence(image))
+
+        response.stdout = b"not tsv"
+        with patch("llm_data_generation.claude_batch.subprocess.run", return_value=response):
+            with self.assertRaisesRegex(ValueError, "invalid TSV"):
+                tesseract_line_confidence(image)
+
+        response.returncode = 1
+        response.stderr = b"Tamil model missing"
+        with patch("llm_data_generation.claude_batch.subprocess.run", return_value=response):
+            with self.assertRaisesRegex(RuntimeError, "Tamil model missing"):
+                tesseract_line_confidence(image)
 
     def test_submit_and_import_merged_group(self):
         lines = [Line(f"llm_book_p010_g001_l{index:03d}", Image.new("L", (4000, 100), 255))
@@ -521,19 +555,25 @@ class ClaudeBatchTests(unittest.TestCase):
             self.assertEqual(submit_merged_batch(self.run, "secret", "claude-test"), "msgbatch_test")
         submitted = json.loads(post.call_args.kwargs["data"])
         self.assertEqual(len(submitted["requests"]), 1)
-        encoded = submitted["requests"][0]["params"]["messages"][0]["content"][0]["source"]["data"]
+        params = submitted["requests"][0]["params"]
+        self.assertEqual(params["tools"][0]["name"], "record_transcription")
+        self.assertEqual(params["tool_choice"], {"type": "tool", "name": "record_transcription"})
+        encoded = params["messages"][0]["content"][0]["source"]["data"]
         with Image.open(io.BytesIO(base64.b64decode(encoded))) as sent:
             self.assertEqual(sent.width, 1568)
             self.assertAlmostEqual(sent.height / sent.width, merged.height / merged.width, delta=0.001)
         self.assertEqual(merged_path.read_bytes(), original_merged)
-        self.assertIn("number on the left", submitted["requests"][0]["params"]["messages"][0]["content"][1]["text"])
+        self.assertIn("number on the left", params["messages"][0]["content"][1]["text"])
         self.assertEqual(json.loads((self.run / "merged_batch.json").read_text(encoding="utf-8"))["image_preprocessing"],
                          {"max_dimension": 1568, "padding": 0})
 
-        payload = json.dumps({"lines": [{"id": index, "text": f"line {index}"} for index in range(1, 11)]})
+        payload = {"lines": [{"id": index, "text": f"line {index}"} for index in range(1, 11)]}
         (self.run / "merged_results.jsonl").write_text(
             json.dumps({"custom_id": "group_000001", "result": {"type": "succeeded", "message": {
-                "stop_reason": "end_turn", "content": [{"type": "text", "text": payload}],
+                "stop_reason": "tool_use", "content": [{
+                    "type": "tool_use", "id": "toolu_test",
+                    "name": "record_transcription", "input": payload,
+                }],
             }}}) + "\n",
             encoding="utf-8",
         )

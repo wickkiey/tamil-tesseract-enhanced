@@ -21,7 +21,7 @@ import requests
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 from data_generation.common import normalized, write_json
-from data_generation.label_helpers import extract_lines, otsu_threshold
+from data_generation.label_helpers import extract_lines, otsu_threshold, parse_confidence
 from data_generation.split_dataset import source_id
 from llm_data_generation.generate import Line
 
@@ -33,22 +33,43 @@ PROMPT = (
 LEGACY_MERGED_PROMPT = (
     "The image contains exactly 10 Tamil text lines, ordered from top to bottom. "
     "Transcribe every line exactly as printed. Preserve punctuation and spacing. "
-    'Return only JSON: {"lines":[{"id":1,"text":"..."}]}. '
-    "Include IDs 1 through 10. Do not invent missing text."
+    "Call the record_transcription tool with IDs 1 through 10 in top-to-bottom order. "
+    "Use an empty text string for any line you cannot read. Do not invent missing text."
 )
 MERGED_PROMPT = (
     "The image contains exactly 10 Tamil text lines. Each has a separate number on the left "
     "identifying its crop; do not include that number in the transcription. "
     "Transcribe every line exactly as printed. Preserve punctuation and spacing. "
-    'Return only valid JSON: {"lines":[{"id":1,"text":"..."}, ...]}. '
-    "Include one item for every numbered ID 1 through 10. Use an empty text string for "
-    "any line you cannot read. Do not invent missing text."
+    "Call the record_transcription tool with one entry for every numbered ID 1 through 10. "
+    "Use an empty text string for any line you cannot read. Do not invent missing text."
 )
+MERGED_TOOL = {
+    "name": "record_transcription",
+    "description": "Record the transcription of each numbered Tamil line.",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "lines": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "integer"},
+                        "text": {"type": "string"},
+                    },
+                    "required": ["id", "text"],
+                },
+            }
+        },
+        "required": ["lines"],
+    },
+}
 
 _SOURCE_LINE = re.compile(
     r"^llm_.+-([0-9a-f]{12})-(\d+)dpi_p(\d+)_(.+)$"
 )
 _CROP_LINE = re.compile(r"ocr_c(\d+)$")
+MIN_LINE_CONFIDENCE = 40.0
 PageKey = tuple[str, int]
 ExistingLines = dict[PageKey, set[tuple[int, int]] | None]
 
@@ -177,6 +198,32 @@ def tesseract_has_text(image: Image.Image) -> bool:
     return bool(result.stdout.decode("utf-8", errors="replace").strip())
 
 
+def tesseract_line_confidence(image: Image.Image) -> float | None:
+    """Return confidence only when Tesseract detects exactly one Tamil text line."""
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    result = subprocess.run(
+        ["tesseract", "stdin", "stdout", "-l", "tam", "--psm", "3", "tsv"],
+        input=buffer.getvalue(), capture_output=True,
+    )
+    if result.returncode:
+        raise RuntimeError(result.stderr.decode("utf-8", errors="replace").strip() or "Tesseract failed")
+    tsv = result.stdout.decode("utf-8", errors="replace")
+    reader = csv.DictReader(io.StringIO(tsv), delimiter="\t")
+    required = {"level", "block_num", "par_num", "line_num", "text"}
+    if reader.fieldnames is None or not required.issubset(reader.fieldnames):
+        raise ValueError("Tesseract returned invalid TSV confidence data")
+    rows = list(reader)
+    detected_lines = {
+        (row["block_num"], row["par_num"], row["line_num"])
+        for row in rows
+        if row["level"] == "5" and (row.get("text") or "").strip()
+    }
+    if len(detected_lines) != 1:
+        return None
+    return parse_confidence(tsv)
+
+
 def otsu_line_crops(image: Image.Image, dpi: int) -> list[Image.Image]:
     """Normalize uneven paper, binarize it, and detect line boxes with Tesseract."""
     gray = image.convert("L")
@@ -292,14 +339,19 @@ def random_page_groups(folder: Path, dpi: int = 300, group_count: int = 10,
             for crop_number, crop in enumerate(crops, 1):
                 if (dpi, crop_number) in used:
                     continue
-                if tesseract_has_text(crop):
+                confidence = tesseract_line_confidence(crop)
+                if confidence is not None and confidence >= MIN_LINE_CONFIDENCE:
                     selected.append((crop_number, crop))
                     if len(selected) == lines_per_group:
                         break
                 else:
                     rejected += 1
             if rejected:
-                print(f"Skipped {rejected} crop(s) without Tesseract text in {source}, page {page_number}")
+                print(
+                    f"Rejected {rejected} crop(s) for low confidence "
+                    f"(<{MIN_LINE_CONFIDENCE:g}), no text, or multiple detected lines "
+                    f"in {source}, page {page_number}"
+                )
             fallback = False
             if lines_per_group == 10 and (len(selected) < 4 or rejected > 6):
                 if used:
@@ -309,7 +361,8 @@ def random_page_groups(folder: Path, dpi: int = 300, group_count: int = 10,
                     print(f"Retrying {source}, page {page_number} with black-and-white line detection")
                     fallback_selected = []
                     for crop_number, crop in enumerate(otsu_line_crops(page_image, dpi), 1):
-                        if tesseract_has_text(crop):
+                        confidence = tesseract_line_confidence(crop)
+                        if confidence is not None and confidence >= MIN_LINE_CONFIDENCE:
                             fallback_selected.append((crop_number, crop))
                             if len(fallback_selected) == lines_per_group:
                                 break
@@ -320,7 +373,11 @@ def random_page_groups(folder: Path, dpi: int = 300, group_count: int = 10,
                         print(f"Black-and-white retry found only {len(fallback_selected)} usable crops "
                               f"in {source}, page {page_number}")
             if len(selected) < lines_per_group:
-                print(f"Skipping {source}, page {page_number}: only {len(selected)} crops with Tesseract text")
+                print(
+                    f"Skipping {source}, page {page_number}: only {len(selected)} crops "
+                    f"with one detected line and Tesseract confidence "
+                    f"at or above {MIN_LINE_CONFIDENCE:g}"
+                )
                 continue
             if fallback:
                 existing[page_key] = None
@@ -587,6 +644,8 @@ def submit_merged_batch(run_dir: Path, api_key: str, model: str, max_tokens: int
             "params": {
                 "model": model,
                 "max_tokens": max_tokens,
+                "tools": [MERGED_TOOL],
+                "tool_choice": {"type": "tool", "name": MERGED_TOOL["name"]},
                 "messages": [{"role": "user", "content": [
                     {"type": "image", "source": {
                         "type": "base64", "media_type": "image/png", "data": encoded,
@@ -765,6 +824,10 @@ def _parse_merged_lines(text: str) -> tuple[dict[int, str], list[str]]:
         payload = json.loads(raw)
     except json.JSONDecodeError as exc:
         raise ValueError(f"Response is not valid JSON: {exc}") from exc
+    return _validate_merged_payload(payload)
+
+
+def _validate_merged_payload(payload: object) -> tuple[dict[int, str], list[str]]:
     entries = payload.get("lines") if isinstance(payload, dict) else None
     if not isinstance(entries, list):
         raise ValueError("Response must contain a lines array")
@@ -833,19 +896,31 @@ def import_merged_results(run_dir: Path, output: Path) -> tuple[int, list[str]]:
             errors.append(f"{identifier} ({stem}): {result}")
             continue
         message = result["message"]
-        if message.get("stop_reason") != "end_turn":
+        if message.get("stop_reason") not in {"end_turn", "tool_use"}:
             errors.append(f"{identifier} ({stem}): stop reason {message.get('stop_reason')}")
             continue
-        blocks = [block["text"] for block in message["content"] if block["type"] == "text"]
-        if len(blocks) != 1:
-            errors.append(f"{identifier} ({stem}): expected exactly one JSON text block")
-            continue
         try:
+            tool_blocks = [
+                block for block in message["content"]
+                if block["type"] == "tool_use" and block.get("name") == MERGED_TOOL["name"]
+            ]
+            text_blocks = [block["text"] for block in message["content"] if block["type"] == "text"]
+            if len(tool_blocks) == 1 and not text_blocks:
+                payload = tool_blocks[0].get("input")
+            elif not tool_blocks and len(text_blocks) == 1:
+                payload = json.loads(text_blocks[0])
+            else:
+                raise ValueError("Expected exactly one transcription tool-use or JSON text block")
             if manifest.get("numbered_lines") is True:
-                transcriptions, line_errors = _parse_merged_lines(blocks[0])
+                transcriptions, line_errors = _validate_merged_payload(payload)
                 errors.extend(f"{identifier} ({stem}): {error}" for error in line_errors)
             else:
-                transcriptions = parse_merged_response(blocks[0])
+                if tool_blocks:
+                    transcriptions, line_errors = _validate_merged_payload(payload)
+                    if line_errors:
+                        raise ValueError(line_errors[0])
+                else:
+                    transcriptions = parse_merged_response(text_blocks[0])
         except ValueError as exc:
             errors.append(f"{identifier} ({stem}): {exc}")
             continue
