@@ -1,4 +1,4 @@
-"""Synthetic lines: corpus, font profiles (RAQM shaping + feature checks), and data/s_* rendering."""
+"""Synthetic lines: corpus, font profiles (RAQM shaping + feature checks), and s_* rendering."""
 
 from __future__ import annotations
 

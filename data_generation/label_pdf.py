@@ -56,7 +56,7 @@ DEFAULT_CONFIG = {
         "finetuned": "artifacts/model/tam_historical.traineddata",
     },
     "default_tesseract_model": "finetuned",
-    "output_dir": "data",
+    "output_dir": "data/labelled",
 }
 
 
@@ -344,7 +344,7 @@ if ss.get("extract_error"):
 st.divider()
 st.subheader("Save")
 out_dir = resolve_path(st.text_input("Data folder (l_<source>_pNNN_lNNN.png + .gt.txt)",
-                                     value=CONFIG.get("output_dir", "data")))
+                                     value=CONFIG.get("output_dir", "data/labelled")))
 source = st.text_input("Source ID (letters, digits, hyphens; one per book/PDF)",
                        value=make_source_id(Path(uploaded.name).stem), key=f"source_{file_id}")
 

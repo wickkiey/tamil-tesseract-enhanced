@@ -5,7 +5,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 PDF_FOLDER = ROOT / "input_pdfs"
 RUN_DIR = ROOT / "runs" / "claude_generated_008"
-OUTPUT_FOLDER = ROOT / "artifacts" / "claude-dataset"
+OUTPUT_FOLDER = ROOT / "data" / "llm"
 
 GROUP_COUNT = 200
 LINES_PER_GROUP = 5

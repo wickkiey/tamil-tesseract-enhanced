@@ -1,5 +1,8 @@
 from collections import Counter
+from contextlib import redirect_stderr
 from dataclasses import replace
+import io
+import json
 from pathlib import Path
 import subprocess
 import tempfile
@@ -8,8 +11,8 @@ from unittest.mock import patch
 
 from PIL import Image
 
-from data_generation import split_dataset as dataset, synthetic
-from data_generation.common import PACKAGE_DIR
+from data_generation import cli as data_cli, split_dataset as dataset, synthetic
+from data_generation.common import Config, PACKAGE_DIR
 from train import common, evaluation, training
 
 PROFILES = PACKAGE_DIR / "profiles.json"
@@ -179,6 +182,116 @@ class SplitDatasetTests(unittest.TestCase):
             for line in (1, 2):
                 write_line(data, dataset.label_stem("book1", page, line), f"காலை {page} {line}")
         return data
+
+    def split_config(self, root: Path, data: Path, llm: Path) -> Config:
+        return Config({
+            "paths": {"data_dir": str(data), "llm_data_dir": str(llm), "profiles": str(PROFILES)},
+            "split": {"output": str(root / "dataset"), "val_ratio": 0.1, "test_ratio": 0.15,
+                      "seed": 42, "include": ["synthetic", "labelled", "llm"]},
+        }, root / "config.toml")
+
+    def test_split_reads_separated_sources_without_modifying_them(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            data = self.make_data(root)
+            synthetic_dir = data / "synthetic"
+            labelled_dir = data / "labelled"
+            synthetic_dir.mkdir()
+            labelled_dir.mkdir()
+            for path in data.iterdir():
+                if path.is_file():
+                    path.rename((synthetic_dir if path.name.startswith("s_") else labelled_dir) / path.name)
+            llm = data / "llm"
+            write_line(llm, "llm_book1_p001_l099", "மாலை 3")
+            cfg = self.split_config(root, data, llm)
+            output, samples = data_cli.split_with_config(cfg, output=root / "combined")
+            self.assertEqual(len(samples), 101)
+            by_id = {sample.sample_id: sample for sample in samples}
+            self.assertEqual(by_id["llm_book1_p001_l099"].split,
+                             by_id[dataset.label_stem("book1", 1, 1)].split)
+            self.assertTrue((llm / "llm_book1_p001_l099.gt.txt").is_file())
+            metadata = json.loads((output / "split.json").read_text(encoding="utf-8"))
+            self.assertEqual({kind: sum(counts.values()) for kind, counts in metadata["by_kind"].items()},
+                             {"synthetic": 80, "labelled": 20, "llm": 1})
+
+    def test_synthetic_default_and_explicit_output_folders(self):
+        cfg = Config.load()
+        with patch.object(data_cli, "generate") as generate:
+            self.assertEqual(data_cli.main(["synthetic"]), 0)
+            self.assertEqual(generate.call_args.args[0], cfg.path("paths", "data_dir") / "synthetic")
+            self.assertEqual(data_cli.main(["synthetic", "--data", "custom"]), 0)
+            self.assertEqual(generate.call_args.args[0], cfg.path("paths", "data_dir", "custom"))
+
+    def test_cli_combines_llm_folder_with_primary_data(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            data = self.make_data(root)
+            llm = root / "claude"
+            for page in range(1, 11):
+                write_line(llm, f"llm_book1_p{page:03d}_l099",
+                           "மாலை 3" if page == 1 else f"LLM page {page}")
+            duplicate = "llm_book2_p001_l001"
+            write_line(data, duplicate, "duplicate")
+            write_line(llm, duplicate, "duplicate")
+            cfg = self.split_config(root, data, llm)
+            with patch.object(data_cli.Config, "load", return_value=cfg):
+                self.assertEqual(data_cli.main(["split", "--output", str(root / "combined"),
+                                                "--test-ratio", "0.15"]), 0)
+            output = root / "combined"
+            samples = dataset.load_manifest(output)
+            self.assertEqual(len(samples), 111)
+            by_id = {sample.sample_id: sample for sample in samples}
+            self.assertEqual(by_id["llm_book1_p001_l099"].kind, "real")
+            self.assertEqual(by_id["llm_book1_p001_l099"].split,
+                             by_id[self.synthetic_stem("மாலை 3", "modern_sans", 0)].split)
+            self.assertEqual(by_id["llm_book1_p001_l099"].split,
+                             by_id[dataset.label_stem("book1", 1, 1)].split)
+            metadata = json.loads((output / "split.json").read_text(encoding="utf-8"))
+            self.assertEqual(sum(metadata["by_kind"]["llm"].values()), 11)
+            self.assertEqual(metadata["llm_data_dir"], str(llm.resolve()))
+
+    def test_llm_conflicts_are_rejected_before_output_is_modified(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            data = self.make_data(root)
+            llm = root / "claude"
+            stem = "llm_book1_p001_l001"
+            write_line(data, stem, "original")
+            write_line(llm, stem, "different")
+            output = root / "dataset"
+            output.mkdir()
+            (output / "manifest.json").write_text("existing", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Conflicting duplicate"):
+                dataset.split_dataset(data, output, include=("synthetic", "labelled", "llm"),
+                                      overwrite=True, llm_data_dir=llm)
+            self.assertEqual((output / "manifest.json").read_text(encoding="utf-8"), "existing")
+
+    def test_llm_folder_overrides_and_missing_folder_warning(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            data = self.make_data(root)
+            llm = root / "missing"
+            cfg = self.split_config(root, data, llm)
+            warning = io.StringIO()
+            with redirect_stderr(warning):
+                _, samples = data_cli.split_with_config(cfg, output=root / "default")
+            self.assertEqual(len(samples), 100)
+            self.assertIn("LLM data folder not found", warning.getvalue())
+            with self.assertRaises(FileNotFoundError):
+                data_cli.split_with_config(cfg, output=root / "explicit", llm_data=llm)
+            with self.assertRaisesRegex(ValueError, "requires llm"):
+                data_cli.split_with_config(cfg, output=root / "excluded", include=["synthetic"],
+                                           llm_data=llm)
+            _, samples = data_cli.split_with_config(cfg, output=root / "override", data=data)
+            self.assertEqual(len(samples), 100)
+
+    def test_output_must_not_contain_input_folder(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            data = self.make_data(root)
+            with self.assertRaisesRegex(ValueError, "cannot contain an input folder"):
+                dataset.split_dataset(data, root)
+            self.assertTrue(data.is_dir())
 
     def test_text_and_page_groups_share_a_split_and_growth_is_stable(self):
         with tempfile.TemporaryDirectory() as directory:

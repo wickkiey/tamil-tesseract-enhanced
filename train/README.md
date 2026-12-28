@@ -16,9 +16,9 @@ Data comes first:
 
 ```bash
 python -m data_generation setup        # fonts + base model into assets/
-python -m data_generation synthetic    # data/s_*
-python -m data_generation label        # data/l_<source>_pNNN_lNNN (Streamlit)
-python -m data_generation split        # data/ -> artifacts/dataset
+python -m data_generation synthetic    # data/synthetic/s_*
+python -m data_generation label        # data/labelled/l_* (Streamlit)
+python -m data_generation split        # data/ + Claude pairs -> artifacts/dataset
 python -m train train --dataset artifacts/dataset
 ```
 
@@ -44,8 +44,10 @@ Relative paths are resolved against the repository root; every output goes to
 | `[promote]` | `output`, `history`, `metric`, `labeling_config` |
 | `[run]` | `output` |
 
-`run` and `improve` split `data/` using the `[paths]` and `[split]` settings of the
-file named by `data_config` (`data_generation/config.toml`).
+`run` splits `data/` and the configured Claude folder using the `[paths]` and
+`[split]` settings of `data_config` (`data_generation/config.toml`). `improve`
+does the same by default; an explicit `--data` selects a standalone source
+without automatically adding the configured Claude folder.
 
 ## Requirements
 
@@ -125,7 +127,7 @@ python -m train improve --once
 python -m train improve --data data --margin 0.02 --max-iterations 5
 ```
 
-The loop watches the `l_*` labelled lines in `data/`. Each iteration re-splits
+The loop watches the `l_*` labelled lines in `data/labelled/`. Each iteration re-splits
 `data/` into `artifacts/improve/iter-NNN/dataset`, fine-tunes from the previous
 model, and evaluates the original Tesseract model against the fine-tuned model on
 the configured split. Baseline and fine-tuned metrics are printed and appended to

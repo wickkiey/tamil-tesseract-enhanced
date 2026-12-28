@@ -50,6 +50,26 @@ class ImprovementHelpersTests(unittest.TestCase):
 
 
 class ImproveLoopTests(unittest.TestCase):
+    def test_default_watches_labelled_folder_and_uses_all_configured_sources(self):
+        cfg = Config.load()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            data = root / "data"
+            labelled = data / "labelled"
+            labelled.mkdir(parents=True)
+            (labelled / "l_book1_p001_l001.gt.txt").write_text("மாலை\n", encoding="utf-8")
+            (labelled / "l_book1_p001_l001.png").write_bytes(b"image")
+            data_cfg = improve.DataConfig({"paths": {"data_dir": str(data)}}, root / "config.toml")
+            args = argparse.Namespace(data=None, output=root / "improve", base=None,
+                                      model_name="test", iterations=10, learning_rate=0.0001,
+                                      split="test", margin=0.0, max_iterations=1,
+                                      wait_seconds=0, timeout=0, once=True)
+            with patch.object(improve.DataConfig, "load", return_value=data_cfg), \
+                    patch.object(improve, "split_with_config", side_effect=RuntimeError("stop")) as split:
+                with self.assertRaisesRegex(RuntimeError, "stop"):
+                    improve.improve(cfg, args)
+            self.assertIsNone(split.call_args.kwargs["data"])
+
     def test_prints_and_records_accuracy_comparison(self):
         cfg = Config.load()
         with tempfile.TemporaryDirectory() as directory:

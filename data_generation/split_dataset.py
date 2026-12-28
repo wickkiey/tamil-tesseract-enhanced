@@ -221,8 +221,31 @@ def assign_splits(lines: list[Line], val_ratio: float, test_ratio: float, seed: 
 
 def split_dataset(data_dir: Path, output: Path, val_ratio: float = 0.1, test_ratio: float = 0.1,
                   seed: int = 42, include: tuple[str, ...] = DEFAULT_KINDS, profiles_path: Path | None = None,
-                  overwrite: bool = False) -> list[Sample]:
+                  overwrite: bool = False, llm_data_dir: Path | None = None) -> list[Sample]:
     lines = discover(data_dir, tuple(include), profiles_path)
+    if llm_data_dir is not None and "llm" not in include:
+        raise ValueError("An LLM data folder requires llm in include.")
+    sources = [(data_dir / kind, (kind,)) for kind in ("synthetic", "labelled")
+               if kind in include and (data_dir / kind).is_dir()]
+    if llm_data_dir is not None and llm_data_dir.resolve() != data_dir.resolve():
+        sources.append((llm_data_dir, ("llm",)))
+    existing = {line.stem.casefold(): line for line in lines}
+    for folder, kinds in sources:
+        duplicates = 0
+        for line in discover(folder, kinds, profiles_path):
+            previous = existing.get(line.stem.casefold())
+            if previous is not None:
+                if (line.stem != previous.stem or line.image_sha256 != previous.image_sha256
+                        or line.text_sha256 != previous.text_sha256):
+                    raise ValueError(
+                        f"Conflicting duplicate line ID {line.stem}: {previous.image} and {line.image}"
+                    )
+                duplicates += 1
+                continue
+            lines.append(line)
+            existing[line.stem.casefold()] = line
+        if duplicates:
+            print(f"Skipped {duplicates} identical pair(s) from {folder}.")
     if not lines:
         raise ValueError(f"No {'/'.join(include)} line pairs found in {data_dir}")
     assignments = assign_splits(lines, val_ratio, test_ratio, seed)
@@ -230,6 +253,9 @@ def split_dataset(data_dir: Path, output: Path, val_ratio: float = 0.1, test_rat
     missing = [split for split in SPLITS if not counts[split]]
     if missing:
         raise ValueError(f"Split(s) {missing} would be empty ({dict(counts)}); add more data or adjust the ratios.")
+    for source in (data_dir, llm_data_dir):
+        if source is not None and source.resolve().is_relative_to(output.resolve()):
+            raise ValueError(f"Dataset output cannot contain an input folder: {output} and {source}")
     if output.exists() and any(output.iterdir()):
         if not overwrite:
             raise ValueError(f"Dataset output is nonempty: {output}; choose a new folder or pass --overwrite.")
@@ -252,12 +278,15 @@ def split_dataset(data_dir: Path, output: Path, val_ratio: float = 0.1, test_rat
     save_manifest(output, samples)
     by_kind = {kind: dict(Counter(assignments[l.stem] for l in lines if l.kind == kind)) for kind in include}
     write_json(output / "split.json", {"data_dir": str(data_dir.resolve()),
+                                       "llm_data_dir": str(llm_data_dir.resolve()) if llm_data_dir else None,
                                        "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                                        "seed": seed, "val_ratio": val_ratio, "test_ratio": test_ratio,
                                        "include": list(include), "splits": dict(counts), "by_kind": by_kind,
                                        "grouping": "same text, identical image, or same labelled page share a split"})
     load_manifest(output)
     print(f"Split {len(samples)} line pairs from {data_dir} into {output}")
+    if llm_data_dir is not None and llm_data_dir.resolve() != data_dir.resolve():
+        print(f"  Additional LLM pairs from {llm_data_dir}")
     for kind, split_counts in by_kind.items():
         print(f"  {kind:<10} " + "  ".join(f"{s}={split_counts.get(s, 0)}" for s in SPLITS))
     return samples

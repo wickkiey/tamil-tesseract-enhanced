@@ -16,16 +16,17 @@ Adjust absolute paths if you move the project.
 | `assets/fonts` | Downloaded fonts and licenses |
 | `assets/models/tam.traineddata` | Original floating-point Tamil baseline |
 | `assets/provenance.json` | Download URLs, licenses and hashes |
-| `data/` | Flat folder of `s_*` synthetic and `l_*` labelled line pairs |
-| `data/meta/` | `synthetic.json`, `font_probe.json` and `probe_*.png` from `synthetic` |
+| `data/synthetic/` | Synthetic `s_*` line pairs and `meta/` generation details |
+| `data/labelled/` | Human-labelled `l_*` line pairs |
+| `data/llm/` | Claude-labelled `llm_*` line pairs |
 | `artifacts/dataset` | Train/val/test dataset written by `python -m data_generation split` |
 | `artifacts/model`, `artifacts/evaluation` | Default training and evaluation outputs |
 | `artifacts/improve`, `artifacts/releases`, `artifacts/run` | Improve iterations, promoted models, one-command runs |
 | `models/approved-v1` | Tracked, shareable release of the smoke model plus `manifest.json` |
 
-The local Git repository tracks source, tests, documentation, labelled `data/l_*`
-lines and shareable model releases under `models\`. Assets, `artifacts\`,
-synthetic `data/s_*` lines, `data/meta/`, training checkpoints, logs and Python
+The local Git repository tracks source, tests, documentation and shareable model
+releases under `models\`. Assets, `artifacts\`, all source data under `data\`,
+training checkpoints, logs and Python
 caches are ignored, not deleted. Synthetic lines can be regenerated with
 `python -m data_generation synthetic --lines N --variants N`. Back up ignored
 files separately if you need to preserve an exact experiment.
@@ -77,9 +78,9 @@ Typical workflow:
 
 ```bash
 python -m data_generation setup
-python -m data_generation synthetic            # data/s_*
-python -m data_generation label                # data/l_<source>_pNNN_lNNN
-python -m data_generation split                # data/ -> artifacts/dataset
+python -m data_generation synthetic            # data/synthetic/s_*
+python -m data_generation label                # data/labelled/l_<source>_pNNN_lNNN
+python -m data_generation split                # data/ + Claude pairs -> artifacts/dataset
 python -m train train --dataset artifacts/dataset
 python -m train evaluate
 ```
@@ -124,7 +125,7 @@ python -m data_generation synthetic \
   --lines 1500 --variants 4 --seed 42 --overwrite
 ```
 
-With six profiles, this makes **36,000 pairs** in `data/`:
+With six profiles, this makes **36,000 pairs** in `data/synthetic/`:
 `1,500 unique text lines x 6 profiles x 4 variants`. Each is saved as
 `s_<texthash16>_<profile>_<variant>.png` + `.gt.txt`.
 
@@ -137,7 +138,7 @@ With six profiles, this makes **36,000 pairs** in `data/`:
   `--overwrite`, which replaces only `s_*` files and keeps `l_*` labelled lines.
 - `synthetic` does not assign splits; run `python -m data_generation split` afterwards.
 
-Inspect `data/meta/probe_*.png` sheets and `data/meta/font_probe.json` before training.
+Inspect `data/synthetic/meta/probe_*.png` sheets and `data/synthetic/meta/font_probe.json` before training.
 The historical Korkai profile is verified to change all seven key ai/nedil clusters.
 Vaagai is an archival typeface revival. Neither font guarantees a match to every
 historical book.
@@ -162,7 +163,7 @@ python -m data_generation synthetic \
 ```
 
 With six profiles, this makes **90,000 pairs**. A custom corpus is not automatically
-augmented with the built-in diagnostic lines. Check `data/meta/synthetic.json`,
+augmented with the built-in diagnostic lines. Check `data/synthetic/meta/synthetic.json`,
 especially `target_occurrences`; absent targets cannot have a meaningful accuracy.
 Long text becomes wide line images: prefer realistic line lengths rather than
 whole paragraphs.
@@ -198,7 +199,8 @@ New output characters need charset expansion, which is not implemented.
 
 ### D. Dataset versions versus a fixed benchmark
 
-`python -m data_generation split` reads `data/` and writes
+`python -m data_generation split` reads `data/synthetic/`, `data/labelled/` and,
+by default, reviewed `llm_*` pairs from `data/llm/`. It writes
 `artifacts/dataset/{train,val,test}` plus `manifest.json` and `split.json`:
 
 ```bash
@@ -211,8 +213,11 @@ page form one group and always land in the same split, so all font/noise variant
 of the same text stay together. Fonts are shared across splits. Each group's split
 comes from a seeded hash of the group, so adding data never moves existing groups.
 The three built-in diagnostic lines are pinned to train, val and test respectively.
-Use `--include synthetic labelled` to choose line kinds and `--overwrite` to replace
-an existing split dataset.
+Use `--include synthetic labelled` to exclude LLM pairs and `--overwrite` to replace
+an existing split dataset. The additional LLM folder is configured by `[paths]
+llm_data_dir` in `data_generation/config.toml` or overridden with `--llm-data`.
+When `--data` selects a different standalone folder, add `--llm-data` explicitly
+to include a second source. Review machine-generated labels before training.
 
 Changing `--seed` or the ratios reshuffles which groups land in val/test. Therefore:
 
@@ -235,10 +240,10 @@ python -m data_generation label
 # or: streamlit run data_generation/label_pdf.py
 ```
 
-Each labelled line is saved into `data/` as `l_<source>_p001_l002.png` +
+Each labelled line is saved into `data/labelled/` as `l_<source>_p001_l002.png` +
 `.gt.txt` (page 1, line 2). The source id uses letters, digits and hyphens and
 defaults to the PDF file name. Labeller settings, including the Tesseract models
-it offers and `output_dir` (`data`), are in `data_generation/labeling_config.json`.
+it offers and `output_dir` (`data/labelled`), are in `data_generation/labeling_config.json`.
 
 ### B. Re-split
 
@@ -583,7 +588,7 @@ Each iteration:
    `max_iterations`; `0` means keep looping while labels keep arriving).
 
 The default `output` is `artifacts/improve`. New or edited `l_*` label pairs in
-`data/` trigger the next iteration; the script polls every `wait_seconds` until
+`data/labelled/` trigger the next iteration; the script polls every `wait_seconds` until
 `timeout` (`0` = indefinitely). Re-running resumes with the last model and last
 known label fingerprints.
 

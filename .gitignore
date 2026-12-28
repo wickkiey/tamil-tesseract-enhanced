@@ -8,10 +8,8 @@ artifacts/
 # VS Code launch configurations are local to each workspace.
 **/.vscode/launch.json
 
-# Synthetic lines are reproducible with `python -m data_generation synthetic`;
-# hand-labelled l_* lines in data/ are kept visible to git.
-data/s_*
-data/meta/
+# Original data includes potentially private labelled PDF content; back it up separately.
+data/*
 
 # Model releases are tracked (models/**/*.traineddata + manifest.json);
 # keep training-only artifacts out of them.
@@ -20,7 +18,6 @@ models/**/*.lstm
 models/**/*.lstm-*
 models/**/*.list
 models/**/*.log
-data/*
 models/
 
 # LLM-generated line images and transcriptions can contain private PDF content.

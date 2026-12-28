@@ -4,5 +4,5 @@
     "finetuned": "models/approved-v1/tam_historical.traineddata"
   },
   "default_tesseract_model": "finetuned",
-  "output_dir": "data"
+  "output_dir": "data/labelled"
 }

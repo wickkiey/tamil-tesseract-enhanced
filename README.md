@@ -16,15 +16,16 @@ Training code is in [`train/`](train/), with one module per stage and a single
 config file, [`train/config.toml`](train/config.toml). **See
 [train/README.md](train/README.md)** for a short run section for each stage.
 
-All line pairs live in one flat `data/` folder: `s_*` synthetic lines and `l_*`
-labelled lines. Generated outputs (split datasets, models, evaluations, improve
-iterations, releases) go to `artifacts/`.
+Original synthetic `s_*`, human-labelled `l_*`, and Claude `llm_*` line pairs
+live in `data/synthetic/`, `data/labelled/`, and `data/llm/`, respectively. Generated
+outputs (split datasets, models, evaluations, improve iterations, releases) go
+to `artifacts/`.
 
 ```bash
 python -m data_generation setup        # fonts + base model -> assets/
-python -m data_generation synthetic    # data/s_*
-python -m data_generation label        # Streamlit labeller -> data/l_<source>_pNNN_lNNN
-python -m data_generation split        # data/ -> artifacts/dataset
+python -m data_generation synthetic    # data/synthetic/s_*
+python -m data_generation label        # Streamlit labeller -> data/labelled/l_*
+python -m data_generation split        # data/ sources -> artifacts/dataset
 python -m train train --dataset artifacts/dataset
 python -m train evaluate               # saves accuracy to models/<name>/
 python -m train improve                # new labels -> re-split -> fine-tune -> accuracy loop
@@ -55,7 +56,7 @@ a claim that every old book uses precisely these forms.
 Before rendering, the pipeline checks Unicode cmap coverage and enabled GSUB
 features. It then compares pixels with features disabled/enabled. A historical
 profile that changes no target probe is rejected. `synthetic` writes these to
-`data/meta/`, next to `synthetic.json`:
+`data/synthetic/meta/`, next to `synthetic.json`:
 
 - `font_probe.json`: changed-pixel counts per target cluster and font hash.
 - `probe_*.png`: comparison sheets; **left = features off, right = configured features**.
@@ -94,9 +95,9 @@ preserve your assets and provenance for reproducibility.
 
 ## One-command complete flow
 
-`python -m train run` splits `data/` (using `data_generation/config.toml`), trains
-and evaluates in one go. It does not download assets or generate data, so create
-the data first. Small smoke test:
+`python -m train run` splits `data/` and the configured Claude folder (using
+`data_generation/config.toml`), trains and evaluates in one go. It does not
+download assets or generate data, so create the data first. Small smoke test:
 
 ```bash
 python -m data_generation setup
@@ -104,7 +105,7 @@ python -m data_generation synthetic --lines 30 --variants 1
 python -m train run --output artifacts/my-smoke --iterations 50
 ```
 
-This renders 180 image/text pairs into `data/`. `--lines` counts unique
+This renders 180 image/text pairs into `data/synthetic/`. `--lines` counts unique
 transcriptions; multiply by six profiles and `--variants` to get the number of
 images. The split assigns whole text/page groups to train/val/test by a seeded
 hash (about 80/10/10 by default), so exact per-split counts depend on the data.
@@ -127,8 +128,8 @@ avoid mixing datasets, checkpoints or metrics from different experiments.
 ### Local Git repository
 
 Source code, tests, profiles, configs, dependency requirements, this
-documentation, labelled `data/l_*` lines and shareable model releases under
-`models\` are tracked. `assets\`, `artifacts\`, `data/s_*`, `data/meta/`, virtual
+documentation and shareable model releases under
+`models\` are tracked. `assets\`, `artifacts\`, `data\`, virtual
 environments and Python caches are ignored. Synthetic lines, split datasets and
 training checkpoints remain available locally but are not stored in Git. Use the
 setup/synthetic commands to recreate them (for example
@@ -164,7 +165,7 @@ python -m train run --output artifacts/custom01 --iterations 5000
 ```
 
 Custom corpora are not modified with diagnostic lines. Check
-`data/meta/synthetic.json` for target occurrence counts; an absent target is
+`data/synthetic/meta/synthetic.json` for target occurrence counts; an absent target is
 not measurable. The renderer refuses unsupported characters instead
 of using font fallback.
 
@@ -192,14 +193,9 @@ Typography changes the image, **not the Unicode label**.
 
 ```text
 data/
-  s_<texthash16>_<profile>_<variant>.png
-  s_<texthash16>_<profile>_<variant>.gt.txt
-  l_<source>_p001_l002.png
-  l_<source>_p001_l002.gt.txt
-  meta/
-    synthetic.json
-    font_probe.json
-    probe_korkai_historical.png
+  synthetic/   s_*.png, s_*.gt.txt and meta/
+  labelled/    l_*.png and l_*.gt.txt
+  llm/         llm_*.png and llm_*.gt.txt
 
 artifacts/dataset/          (written by `python -m data_generation split`)
   manifest.json
@@ -238,7 +234,7 @@ Label lines from a PDF with the Streamlit labeller:
 python -m data_generation label    # or: streamlit run data_generation/label_pdf.py
 ```
 
-It saves each line into `data/` as `l_<source>_p001_l002.png` + `.gt.txt`; the
+It saves each line into `data/labelled/` as `l_<source>_p001_l002.png` + `.gt.txt`; the
 source id (letters, digits, hyphens) defaults to the PDF file name. Labeller
 settings are in `data_generation/labeling_config.json`.
 
@@ -267,7 +263,7 @@ Correct the pair in `data/` and re-run `split` instead.
 ### Continuous labelling and fine-tuning
 
 `python -m train improve` runs the whole improvement cycle as one script: it
-watches the `l_*` labelled lines in `data/`, re-splits `data/` into
+watches the `l_*` labelled lines in `data/labelled/`, re-splits `data/` into
 `artifacts/improve/iter-NNN/dataset`, fine-tunes from the previous iteration's
 model, and prints baseline (Tesseract) versus fine-tuned accuracy. It waits for new
 or edited labels, then repeats until the fine-tuned model beats Tesseract on the

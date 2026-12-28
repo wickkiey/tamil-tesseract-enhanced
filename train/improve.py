@@ -104,7 +104,8 @@ def print_summary(iteration: int, label_count: int, split: str, result: dict) ->
 
 def improve(cfg: Config, args: argparse.Namespace) -> None:
     data_cfg = DataConfig.load(cfg.path("paths", "data_config"))
-    data_dir = data_cfg.path("paths", "data_dir", args.data)
+    source_dir = data_cfg.path("paths", "data_dir", args.data)
+    data_dir = source_dir / "labelled" if (source_dir / "labelled").is_dir() else source_dir
     output = cfg.path("improve", "output", args.output)
     baseline_model = cfg.path("paths", "base_model")
     base_override = cfg.optional_path("improve", "base", args.base)
@@ -151,7 +152,7 @@ def improve(cfg: Config, args: argparse.Namespace) -> None:
         if iteration_dir.exists():
             raise ValueError(f"Iteration directory already exists: {iteration_dir}")
         iteration_dir.mkdir(parents=True)
-        dataset, _ = split_with_config(data_cfg, output=iteration_dir / "dataset", data=data_dir)
+        dataset, _ = split_with_config(data_cfg, output=iteration_dir / "dataset", data=args.data)
 
         model_name = f"{name}_iter{iteration:03d}"
         print(f"\nIteration {iteration}: fine-tuning from {base_model} on "
