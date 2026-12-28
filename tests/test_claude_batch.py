@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import pymupdf
+from openpyxl import load_workbook
 from PIL import Image
 import requests
 
@@ -204,6 +205,17 @@ class ClaudeBatchTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     claude_image(path, maximum, padding)
 
+    def test_height_limit_preserves_aspect_ratio_and_padding(self):
+        path = sorted((self.run / "images").glob("*.png"))[0]
+        Image.new("L", (400, 200), 0).save(path)
+        self.assertEqual(claude_image(path, 300, 10, max_height=100).size, (180, 100))
+        self.assertEqual(claude_image(path, 100, 0, max_height=150).size, (100, 50))
+        self.assertEqual(claude_image(path, None, 0, max_height=100).size, (200, 100))
+        self.assertEqual(claude_image(path, 500, 0, max_height=300).size, (400, 200))
+        for value in (0, -1, True, 1.5):
+            with self.subTest(max_height=value), self.assertRaises(ValueError):
+                claude_image(path, 300, 0, max_height=value)
+
     def test_usage_includes_invalid_responses_and_reports_missing_usage(self):
         first = self.success("line_000000", "first")
         first["result"]["message"]["usage"] = {"input_tokens": 120, "output_tokens": 30}
@@ -230,6 +242,38 @@ class ClaudeBatchTests(unittest.TestCase):
         self.assertEqual(status.call_count, 3)
         self.assertEqual(sleep.call_count, 2)
         sleep.assert_called_with(10)
+
+    def test_batch_notebooks_pass_configured_image_options(self):
+        from llm_data_generation import batch_config
+
+        notebooks = Path(__file__).resolve().parents[1] / "llm_data_generation"
+        generation = json.loads((notebooks / "01_generate_claude_batch.ipynb").read_text(encoding="utf-8"))
+        submit = json.loads((notebooks / "02_submit_claude_batch.ipynb").read_text(encoding="utf-8"))
+        generate_cells = {cell["id"]: "".join(cell["source"]) for cell in generation["cells"]}
+        submit_cells = {cell["id"]: "".join(cell["source"]) for cell in submit["cells"]}
+
+        generation_namespace = {}
+        exec(generate_cells["fd41d49f"], generation_namespace)
+        prepare = Mock(return_value={"groups": []})
+        generation_namespace["prepare_random_groups"] = prepare
+        exec(generate_cells["73828975"], generation_namespace)
+        self.assertEqual(prepare.call_args.kwargs["line_gap"], batch_config.LINE_GAP_PIXELS)
+        self.assertEqual(prepare.call_args.kwargs["max_line_height"], batch_config.MAX_LINE_HEIGHT)
+        self.assertEqual(prepare.call_args.kwargs["report_image_max_dimension"], batch_config.IMAGE_MAX_DIMENSION)
+        self.assertEqual(prepare.call_args.kwargs["report_image_max_height"], batch_config.IMAGE_MAX_HEIGHT)
+        self.assertEqual(prepare.call_args.kwargs["report_prompt_tokens"], batch_config.REPORT_PROMPT_TOKENS)
+        self.assertEqual(prepare.call_args.kwargs["report_output_tokens"], batch_config.REPORT_OUTPUT_TOKENS)
+
+        (self.run / "merged_batch.json").write_text(json.dumps({"groups": []}), encoding="utf-8")
+        submit_namespace = {}
+        with patch("pathlib.Path.read_text", return_value=json.dumps({"groups": []})):
+            exec(submit_cells["f2bb49b7"], submit_namespace)
+        submit_batch_mock = Mock(return_value="msgbatch_test")
+        submit_namespace["submit_merged_batch"] = submit_batch_mock
+        with patch.dict("os.environ", {"ANTHROPIC_API_KEY": "test-key"}):
+            exec(submit_cells["9f0799f7"], submit_namespace)
+        self.assertEqual(submit_batch_mock.call_args.kwargs["image_max_dimension"], batch_config.IMAGE_MAX_DIMENSION)
+        self.assertEqual(submit_batch_mock.call_args.kwargs["image_max_height"], batch_config.IMAGE_MAX_HEIGHT)
 
     def test_realtime_notebook_omits_temperature_unless_requested(self):
         path = Path(__file__).resolve().parents[1] / "llm_data_generation" / "exp_claude_realtime.ipynb"
@@ -289,6 +333,127 @@ class ClaudeBatchTests(unittest.TestCase):
         self.assertEqual(parsed[10], "line 10")
         with self.assertRaisesRegex(ValueError, "Missing transcription for line 2"):
             parse_merged_response(json.dumps({"lines": [{"id": 1, "text": "one"}]}))
+
+    def test_merge_limits_line_height_without_upscaling_or_changing_crops(self):
+        tall = Image.new("L", (120, 100), 0)
+        short = Image.new("L", (120, 20), 0)
+        merged = merge_line_images([Line("tall", tall), Line("short", short)],
+                                   padding=8, max_line_height=50)
+        label_width = merged.width - 120
+        rows = []
+        for y in range(merged.height):
+            xs = [x for x in range(label_width, merged.width) if merged.getpixel((x, y)) == 0]
+            if xs:
+                rows.append((y, len(xs)))
+        self.assertEqual(len([row for row in rows if row[1] == 60]), 50)
+        self.assertEqual(len([row for row in rows if row[1] == 120]), 20)
+        self.assertEqual(tall.size, (120, 100))
+        self.assertEqual(short.size, (120, 20))
+        for value in (0, -1, True, 1.5):
+            with self.subTest(max_line_height=value), self.assertRaises(ValueError):
+                merge_line_images([Line("tall", tall)], max_line_height=value)
+
+    def test_five_line_group_generation_submission_and_import(self):
+        document = pymupdf.open()
+        for _ in range(10):
+            document.new_page(width=200, height=100)
+        document.save(self.pdfs / "ten-pages.pdf")
+        document.close()
+        crops = [Image.new("L", (100, 20), index) for index in range(5)]
+        run_dir = self.root / "five-line-run"
+        with patch("llm_data_generation.claude_batch.extract_lines", return_value=crops), \
+             patch("llm_data_generation.claude_batch.tesseract_line_confidence", return_value=80.0):
+            manifest = prepare_random_groups(
+                self.pdfs, run_dir, dpi=72, group_count=1, lines_per_group=5, seed=42,
+                line_gap=20, max_line_height=10,
+                report_image_max_dimension=500, report_image_max_height=70,
+                report_prompt_tokens=100, report_output_tokens=200,
+            )
+        self.assertEqual(manifest["lines_per_group"], 5)
+        self.assertEqual(manifest["line_gap"], 20)
+        self.assertEqual(manifest["max_line_height"], 10)
+        self.assertEqual(len(manifest["groups"][0]["lines"]), 5)
+        self.assertTrue(manifest["groups"][0]["stem"].endswith("_5lines"))
+        with Image.open(run_dir / manifest["groups"][0]["lines"][0]["path"]) as crop:
+            self.assertEqual(crop.size, (100, 20))
+        with Image.open(run_dir / manifest["groups"][0]["main_image"]) as merged:
+            self.assertEqual(merged.height, 5 * 40 + 4 * 20)
+            original_merged = merged.size
+        report = load_workbook(run_dir / "batch_report.xlsx", data_only=True)
+        sheet = report.active
+        self.assertEqual(sheet["A2"].value, "group_000001")
+        self.assertEqual(sheet["B2"].value, str((run_dir / manifest["groups"][0]["main_image"]).resolve()))
+        self.assertEqual((sheet["C2"].value, sheet["D2"].value), original_merged)
+        self.assertEqual(sheet["F2"].value, 70)
+        self.assertEqual(sheet["I2"].value, ((sheet["G2"].value + 27) // 28)
+                         * ((sheet["H2"].value + 27) // 28))
+        self.assertEqual(sheet["J2"].value, sheet["I2"].value + 100)
+        summary = {sheet.cell(row, 1).value: sheet.cell(row, 2).value
+                   for row in range(4, sheet.max_row + 1)}
+        self.assertAlmostEqual(summary["Sample total batch cost (USD)"],
+                               (sheet["J2"].value * 0.05 + 200 * 0.25) / 1_000_000)
+        report.close()
+        with self.assertRaisesRegex(ValueError, "line gap"):
+            prepare_random_groups(self.pdfs, run_dir, dpi=72, group_count=1, lines_per_group=5)
+        with self.assertRaisesRegex(ValueError, "max_line_height"):
+            prepare_random_groups(self.pdfs, run_dir, dpi=72, group_count=1,
+                                  lines_per_group=5, line_gap=20)
+
+        response = Mock()
+        response.json.return_value = {"id": "msgbatch_five"}
+        with patch("llm_data_generation.claude_batch.requests.post", return_value=response) as post:
+            with self.assertRaisesRegex(ValueError, "image_max_height"):
+                submit_merged_batch(run_dir, "secret", "claude-test", image_max_height=0)
+            post.assert_not_called()
+            submit_merged_batch(
+                run_dir, "secret", "claude-test", image_max_dimension=500, image_max_height=70,
+            )
+        submitted = json.loads(post.call_args.kwargs["data"])["requests"][0]["params"]
+        self.assertIn("exactly 5 Tamil text lines", submitted["messages"][0]["content"][1]["text"])
+        self.assertEqual(submitted["tool_choice"], {"type": "tool", "name": "record_transcription"})
+        encoded = submitted["messages"][0]["content"][0]["source"]["data"]
+        with Image.open(io.BytesIO(base64.b64decode(encoded))) as sent:
+            self.assertEqual(sent.height, 70)
+            self.assertLessEqual(sent.width, 500)
+            self.assertAlmostEqual(sent.width / sent.height, original_merged[0] / original_merged[1], delta=0.01)
+            self.assertEqual((sheet["E2"].value, sheet["F2"].value), sent.size)
+        saved_manifest = json.loads((run_dir / "merged_batch.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved_manifest["image_preprocessing"],
+                         {"max_dimension": 500, "max_height": 70, "padding": 0})
+        from llm_data_generation.claude_batch_report import write_batch_report
+        report_path = write_batch_report(run_dir, saved_manifest, 400, 40, 100_001, 200)
+        report = load_workbook(report_path, data_only=True)
+        sheet = report.active
+        self.assertEqual(sheet["F2"].value, 70)
+        summary = {sheet.cell(row, 1).value: sheet.cell(row, 2).value
+                   for row in range(4, sheet.max_row + 1)}
+        self.assertAlmostEqual(summary["Sample total batch cost (USD)"],
+                               (sheet["J2"].value * 0.25 + 200 * 1.25) / 1_000_000)
+        report.close()
+
+        result = {
+            "custom_id": "group_000001",
+            "result": {"type": "succeeded", "message": {
+                "stop_reason": "tool_use",
+                "content": [{
+                    "type": "tool_use", "id": "toolu_five", "name": "record_transcription",
+                    "input": {"lines": [
+                        {"id": index, "text": f"line {index}"} for index in range(1, 6)
+                    ]},
+                }],
+            }},
+        }
+        (run_dir / "merged_results.jsonl").write_text(json.dumps(result) + "\n", encoding="utf-8")
+        saved, errors = import_merged_results(run_dir, self.output)
+        self.assertEqual((saved, errors), (5, []))
+
+    def test_haiku_report_accounts_for_server_resize(self):
+        from llm_data_generation.claude_batch_report import _haiku_image_size, _visual_tokens
+
+        self.assertEqual(_haiku_image_size(1920, 1080), (1920, 1080))
+        self.assertEqual(_haiku_image_size(3840, 2160), (2576, 1449))
+        self.assertEqual(_haiku_image_size(2160, 3840), (1449, 2576))
+        self.assertEqual(_visual_tokens(2576, 1449), 4784)
 
     def test_random_groups_replace_crops_below_confidence_threshold(self):
         document = pymupdf.open()

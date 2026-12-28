@@ -30,19 +30,26 @@ PROMPT = (
     "Transcribe this Tamil line exactly as printed. Preserve punctuation and spacing. "
     "Return only the transcription on a single line, without commentary. Do not invent missing text."
 )
-LEGACY_MERGED_PROMPT = (
-    "The image contains exactly 10 Tamil text lines, ordered from top to bottom. "
-    "Transcribe every line exactly as printed. Preserve punctuation and spacing. "
-    "Call the record_transcription tool with IDs 1 through 10 in top-to-bottom order. "
-    "Use an empty text string for any line you cannot read. Do not invent missing text."
-)
-MERGED_PROMPT = (
-    "The image contains exactly 10 Tamil text lines. Each has a separate number on the left "
-    "identifying its crop; do not include that number in the transcription. "
-    "Transcribe every line exactly as printed. Preserve punctuation and spacing. "
-    "Call the record_transcription tool with one entry for every numbered ID 1 through 10. "
-    "Use an empty text string for any line you cannot read. Do not invent missing text."
-)
+def _merged_prompt(line_count: int, numbered_lines: bool) -> str:
+    if numbered_lines:
+        return (
+            f"The image contains exactly {line_count} Tamil text lines. Each has a separate "
+            "number on the left identifying its crop; do not include that number in the "
+            "transcription. Transcribe every line exactly as printed. Preserve punctuation "
+            f"and spacing. Call the record_transcription tool with one entry for every "
+            f"numbered ID 1 through {line_count}. Use an empty text string for any line "
+            "you cannot read. Do not invent missing text."
+        )
+    return (
+        f"The image contains exactly {line_count} Tamil text lines, ordered from top to "
+        "bottom. Transcribe every line exactly as printed. Preserve punctuation and spacing. "
+        f"Call the record_transcription tool with IDs 1 through {line_count} in top-to-bottom "
+        "order. Use an empty text string for any line you cannot read. Do not invent missing text."
+    )
+
+
+LEGACY_MERGED_PROMPT = _merged_prompt(10, numbered_lines=False)
+MERGED_PROMPT = _merged_prompt(10, numbered_lines=True)
 MERGED_TOOL = {
     "name": "record_transcription",
     "description": "Record the transcription of each numbered Tamil line.",
@@ -159,13 +166,25 @@ class BatchGroup:
     lines: list[Line]
 
 
-def merge_line_images(lines: list[Line], padding: int = 8) -> Image.Image:
+def _validate_max_line_height(max_line_height: int | None) -> None:
+    if max_line_height is not None and (
+        not isinstance(max_line_height, int) or isinstance(max_line_height, bool) or max_line_height < 1
+    ):
+        raise ValueError("max_line_height must be a positive whole number or None")
+
+
+def merge_line_images(lines: list[Line], padding: int = 8,
+                      max_line_height: int | None = None) -> Image.Image:
     """Create a numbered, top-to-bottom image while retaining every source line."""
-    if len(lines) != 10:
-        raise ValueError("A batch group must contain exactly 10 lines")
+    if not lines:
+        raise ValueError("A batch group must contain at least one line")
     if not isinstance(padding, int) or isinstance(padding, bool) or padding < 0:
         raise ValueError("padding must be a nonnegative whole number")
+    _validate_max_line_height(max_line_height)
     images = [line.image.convert("L") for line in lines]
+    if max_line_height is not None:
+        for image in images:
+            image.thumbnail((image.width, max_line_height), Image.Resampling.LANCZOS)
     width = max(image.width for image in images)
     font = ImageFont.load_default(size=max(24, round(width * 0.025)))
     margin = max(8, round(font.size * 0.15))
@@ -292,8 +311,7 @@ def random_page_groups(folder: Path, dpi: int = 300, group_count: int = 10,
         raise ValueError("dpi must be positive")
     if not isinstance(group_count, int) or isinstance(group_count, bool) or group_count < 1:
         raise ValueError("group_count must be a positive whole number")
-    if not isinstance(lines_per_group, int) or isinstance(lines_per_group, bool) or lines_per_group < 1:
-        raise ValueError("lines_per_group must be a positive whole number")
+    _validate_lines_per_group(lines_per_group)
 
     pdfs = sorted(path for path in folder.rglob("*")
                   if path.is_file() and path.suffix.lower() == ".pdf")
@@ -353,7 +371,8 @@ def random_page_groups(folder: Path, dpi: int = 300, group_count: int = 10,
                     f"in {source}, page {page_number}"
                 )
             fallback = False
-            if lines_per_group == 10 and (len(selected) < 4 or rejected > 6):
+            if (len(selected) < max(1, (lines_per_group * 2 + 4) // 5)
+                    or rejected * 5 > lines_per_group * 3):
                 if used:
                     print(f"Skipping black-and-white retry for {source}, page {page_number}: "
                           "existing crops prevent safe deduplication")
@@ -392,7 +411,10 @@ def random_page_groups(folder: Path, dpi: int = 300, group_count: int = 10,
                 )
                 for crop_number, image in selected
             ]
-            stem = f"llm_{source}_p{page_number:03d}_ocr_g{group_number:03d}_10lines"
+            stem = (
+                f"llm_{source}_p{page_number:03d}_ocr_g{group_number:03d}_"
+                f"{lines_per_group}lines"
+            )
             produced += 1
             yield BatchGroup(stem=stem, source_pdf=path, page_number=page_number, lines=stem_lines)
             if produced == group_count:
@@ -451,17 +473,48 @@ def prepare_images(pdf_folder: Path, run_dir: Path, dpi: int = 300, start_page: 
 
 def prepare_random_groups(pdf_folder: Path, run_dir: Path, dpi: int = 300,
                           group_count: int = 10, lines_per_group: int = 10,
-                          seed: int | None = None, output: Path | None = None) -> dict:
-    """Create 10-line source folders and their merged PNGs for Claude review."""
-    if lines_per_group != 10:
-        raise ValueError("Claude batch groups must contain exactly 10 lines")
+                          seed: int | None = None, output: Path | None = None,
+                          line_gap: int = 8, max_line_height: int | None = None,
+                          report_image_max_dimension: int = 1568,
+                          report_image_max_height: int | None = None,
+                          report_prompt_tokens: int = 686, report_output_tokens: int = 276) -> dict:
+    """Create source folders and merged PNGs for Claude review."""
+    from llm_data_generation.claude_batch_report import write_batch_report
+
+    _validate_lines_per_group(lines_per_group)
+    if not isinstance(line_gap, int) or isinstance(line_gap, bool) or line_gap < 0:
+        raise ValueError("line_gap must be a nonnegative whole number")
+    _validate_max_line_height(max_line_height)
     run_dir.mkdir(parents=True, exist_ok=True)
     existing_manifest = run_dir / "merged_batch.json"
     existing_groups = run_dir / "groups"
     if existing_manifest.is_file() and existing_groups.is_dir():
         manifest = json.loads(existing_manifest.read_text(encoding="utf-8"))
+        existing_count = _validate_lines_per_group(manifest.get("lines_per_group", 10))
+        if existing_count != lines_per_group:
+            raise ValueError(
+                f"Existing run uses {existing_count} lines per group; use a new run directory "
+                f"to prepare {lines_per_group}-line groups"
+            )
+        existing_gap = manifest.get("line_gap", 8)
+        if existing_gap != line_gap:
+            raise ValueError(
+                f"Existing run uses a {existing_gap}-pixel line gap; use a new run directory "
+                f"to prepare images with a {line_gap}-pixel gap"
+            )
+        existing_max_height = manifest.get("max_line_height")
+        if existing_max_height != max_line_height:
+            raise ValueError(
+                f"Existing run uses max_line_height={existing_max_height}; use a new run directory "
+                f"to prepare images with max_line_height={max_line_height}"
+            )
+        report_path = write_batch_report(
+            run_dir, manifest, report_image_max_dimension, report_image_max_height,
+            report_prompt_tokens, report_output_tokens,
+        )
         print(f"Reusing existing run: {run_dir}")
         print(f"Groups: {len(manifest.get('groups', []))}")
+        print(f"Estimate report: {report_path}")
         return manifest
     if existing_manifest.exists() or existing_groups.exists():
         raise FileExistsError(f"Incomplete run; inspect and resolve it before retrying: {run_dir}")
@@ -471,6 +524,8 @@ def prepare_random_groups(pdf_folder: Path, run_dir: Path, dpi: int = 300,
         "lines_per_group": lines_per_group,
         "numbered_lines": True,
         "seed": seed,
+        "line_gap": line_gap,
+        "max_line_height": max_line_height,
         "groups": [],
     }
     with tempfile.TemporaryDirectory(prefix=".preparing-", dir=run_dir) as temporary:
@@ -497,7 +552,9 @@ def prepare_random_groups(pdf_folder: Path, run_dir: Path, dpi: int = 300,
                 })
 
             merged_path = folder / f"{group.stem}.png"
-            merge_line_images(group.lines).save(merged_path, format="PNG", dpi=(dpi, dpi))
+            merge_line_images(group.lines, padding=line_gap, max_line_height=max_line_height).save(
+                merged_path, format="PNG", dpi=(dpi, dpi)
+            )
             manifest["groups"].append({
                 "stem": group.stem,
                 "source_pdf": str(group.source_pdf),
@@ -513,6 +570,11 @@ def prepare_random_groups(pdf_folder: Path, run_dir: Path, dpi: int = 300,
     print(f"Generated {len(manifest['groups'])} group(s), excluding existing batch and dataset lines")
     manifest_path = existing_manifest
     print(f"Manifest: {manifest_path}")
+    report_path = write_batch_report(
+        run_dir, manifest, report_image_max_dimension, report_image_max_height,
+        report_prompt_tokens, report_output_tokens,
+    )
+    print(f"Estimate report: {report_path}")
     return manifest
 
 
@@ -535,14 +597,28 @@ def _validate_image_options(max_dimension: int | None, padding: int) -> None:
         raise ValueError("max_dimension must be a whole number larger than twice the padding")
 
 
-def claude_image(path: Path, max_dimension: int | None, padding: int) -> Image.Image:
+def _validate_lines_per_group(line_count: object) -> int:
+    if not isinstance(line_count, int) or isinstance(line_count, bool) or line_count < 1:
+        raise ValueError("lines_per_group must be a positive whole number")
+    return line_count
+
+
+def claude_image(path: Path, max_dimension: int | None, padding: int,
+                 max_height: int | None = None) -> Image.Image:
     """Prepare a separate, proportionally resized image with a white border."""
     _validate_image_options(max_dimension, padding)
+    if max_height is not None and (
+        not isinstance(max_height, int) or isinstance(max_height, bool) or max_height <= 2 * padding
+    ):
+        raise ValueError("max_height must be a whole number larger than twice the padding")
     with Image.open(path) as source:
         image = source.convert("L")
-    if max_dimension is not None:
-        inner = max_dimension - 2 * padding
-        image.thumbnail((inner, inner), Image.Resampling.LANCZOS)
+    if max_dimension is not None or max_height is not None:
+        max_width = max_dimension - 2 * padding if max_dimension is not None else image.width
+        height_limit = max_height - 2 * padding if max_height is not None else image.height
+        if max_dimension is not None:
+            height_limit = min(height_limit, max_dimension - 2 * padding)
+        image.thumbnail((max_width, height_limit), Image.Resampling.LANCZOS)
     return ImageOps.expand(image, border=padding, fill="white")
 
 
@@ -611,12 +687,19 @@ def submit_batch(run_dir: Path, api_key: str, model: str, max_tokens: int = 1024
 
 
 def submit_merged_batch(run_dir: Path, api_key: str, model: str, max_tokens: int = 1024,
-                        workspace_id: str | None = None) -> str:
-    """Submit one request per merged image, resizing its longest side to at most 1568 pixels."""
+                        workspace_id: str | None = None, image_max_dimension: int = 1568,
+                        image_max_height: int | None = None) -> str:
+    """Submit one request per merged image, applying the configured image size limits."""
+    _validate_image_options(image_max_dimension, 0)
+    if image_max_height is not None and (
+        not isinstance(image_max_height, int) or isinstance(image_max_height, bool) or image_max_height < 1
+    ):
+        raise ValueError("image_max_height must be a positive whole number")
     manifest_path = run_dir / "merged_batch.json"
     if not manifest_path.is_file():
         raise FileNotFoundError(f"Merged batch manifest not found: {manifest_path}")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    line_count = _validate_lines_per_group(manifest.get("lines_per_group", 10))
     if manifest.get("batch_id"):
         raise FileExistsError("This merged batch is already submitted; do not resubmit it")
     if not manifest.get("groups"):
@@ -632,7 +715,8 @@ def submit_merged_batch(run_dir: Path, api_key: str, model: str, max_tokens: int
             raise FileNotFoundError(f"Merged image not found: {main_path}")
         if hashlib.sha256(main_path.read_bytes()).hexdigest() != group["main_sha256"]:
             raise ValueError(f"Merged image changed since preparation: {main_path}")
-        image = claude_image(main_path, max_dimension=1568, padding=0)
+        image = claude_image(main_path, max_dimension=image_max_dimension, padding=0,
+                             max_height=image_max_height)
         buffer = io.BytesIO()
         image.save(buffer, format="PNG")
         encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
@@ -651,7 +735,7 @@ def submit_merged_batch(run_dir: Path, api_key: str, model: str, max_tokens: int
                         "type": "base64", "media_type": "image/png", "data": encoded,
                     }},
                     {"type": "text", "text": (
-                        MERGED_PROMPT if manifest.get("numbered_lines") is True else LEGACY_MERGED_PROMPT
+                        _merged_prompt(line_count, numbered_lines=manifest.get("numbered_lines") is True)
                     )},
                 ]}],
             },
@@ -660,7 +744,9 @@ def submit_merged_batch(run_dir: Path, api_key: str, model: str, max_tokens: int
     payload = json.dumps({"requests": batch_requests}).encode("utf-8")
     if len(payload) > 256_000_000:
         raise ValueError("Batch exceeds the API's 256 MB request limit")
-    manifest["image_preprocessing"] = {"max_dimension": 1568, "padding": 0}
+    manifest["image_preprocessing"] = {"max_dimension": image_max_dimension, "padding": 0}
+    if image_max_height is not None:
+        manifest["image_preprocessing"]["max_height"] = image_max_height
     manifest["batch_id"] = None
     write_json(manifest_path, manifest)
     response = requests.post(
@@ -815,7 +901,7 @@ def import_results(run_dir: Path, output: Path) -> tuple[int, list[str]]:
     return saved, errors
 
 
-def _parse_merged_lines(text: str) -> tuple[dict[int, str], list[str]]:
+def _parse_merged_lines(text: str, line_count: int = 10) -> tuple[dict[int, str], list[str]]:
     """Parse identifiable lines, reporting invalid or missing transcriptions."""
     raw = text.strip()
     if raw.startswith("```") and raw.endswith("```"):
@@ -824,10 +910,10 @@ def _parse_merged_lines(text: str) -> tuple[dict[int, str], list[str]]:
         payload = json.loads(raw)
     except json.JSONDecodeError as exc:
         raise ValueError(f"Response is not valid JSON: {exc}") from exc
-    return _validate_merged_payload(payload)
+    return _validate_merged_payload(payload, line_count)
 
 
-def _validate_merged_payload(payload: object) -> tuple[dict[int, str], list[str]]:
+def _validate_merged_payload(payload: object, line_count: int = 10) -> tuple[dict[int, str], list[str]]:
     entries = payload.get("lines") if isinstance(payload, dict) else None
     if not isinstance(entries, list):
         raise ValueError("Response must contain a lines array")
@@ -841,7 +927,7 @@ def _validate_merged_payload(payload: object) -> tuple[dict[int, str], list[str]
         text_value = entry.get("text")
         if not isinstance(identifier, int) or isinstance(identifier, bool):
             raise ValueError("Every line must have an integer id")
-        if identifier < 1 or identifier > 10 or identifier in seen:
+        if identifier < 1 or identifier > line_count or identifier in seen:
             raise ValueError(f"Unexpected or duplicate line ID: {identifier}")
         seen.add(identifier)
         if not isinstance(text_value, str):
@@ -851,7 +937,10 @@ def _validate_merged_payload(payload: object) -> tuple[dict[int, str], list[str]
             result[identifier] = normalized(text_value)
         except ValueError as exc:
             errors.append(f"Invalid transcription for line {identifier}: {exc}")
-    errors.extend(f"Missing transcription for line {identifier}" for identifier in sorted(set(range(1, 11)) - seen))
+    errors.extend(
+        f"Missing transcription for line {identifier}"
+        for identifier in sorted(set(range(1, line_count + 1)) - seen)
+    )
     return result, errors
 
 
@@ -864,8 +953,9 @@ def parse_merged_response(text: str) -> dict[int, str]:
 
 
 def import_merged_results(run_dir: Path, output: Path) -> tuple[int, list[str]]:
-    """Import 10 transcriptions from each merged Claude result as Tesseract pairs."""
+    """Import transcriptions from each merged Claude result as Tesseract pairs."""
     _, manifest = _load_merged_batch(run_dir)
+    line_count = _validate_lines_per_group(manifest.get("lines_per_group", 10))
     results: dict[str, dict] = {}
     results_path = run_dir / "merged_results.jsonl"
     if not results_path.is_file():
@@ -912,15 +1002,17 @@ def import_merged_results(run_dir: Path, output: Path) -> tuple[int, list[str]]:
             else:
                 raise ValueError("Expected exactly one transcription tool-use or JSON text block")
             if manifest.get("numbered_lines") is True:
-                transcriptions, line_errors = _validate_merged_payload(payload)
+                transcriptions, line_errors = _validate_merged_payload(payload, line_count)
                 errors.extend(f"{identifier} ({stem}): {error}" for error in line_errors)
             else:
                 if tool_blocks:
-                    transcriptions, line_errors = _validate_merged_payload(payload)
+                    transcriptions, line_errors = _validate_merged_payload(payload, line_count)
                     if line_errors:
                         raise ValueError(line_errors[0])
                 else:
-                    transcriptions = parse_merged_response(text_blocks[0])
+                    transcriptions, line_errors = _parse_merged_lines(text_blocks[0], line_count)
+                    if line_errors:
+                        raise ValueError(line_errors[0])
         except ValueError as exc:
             errors.append(f"{identifier} ({stem}): {exc}")
             continue
