@@ -9,8 +9,9 @@ import unicodedata
 
 import regex
 
+from data_generation.split_dataset import load_manifest
+
 from .common import TARGETS, digest, normalized, run_tool, tool, write_json
-from .dataset import load_manifest
 
 
 def alignment(reference: list[str], hypothesis: list[str]) -> tuple[int, list[tuple[str | None, str | None]]]:

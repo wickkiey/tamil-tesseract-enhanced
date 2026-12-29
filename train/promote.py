@@ -10,8 +10,7 @@ from pathlib import Path
 import shutil
 import sys
 
-from .common import ROOT, digest, write_json
-from .config import Config
+from .common import ROOT, Config, digest, write_json
 
 METRICS = ("cer", "wer", "grapheme_error_rate", "character_accuracy", "grapheme_accuracy",
            "exact_line_accuracy")

@@ -2,7 +2,14 @@
 __pycache__/
 assets/
 runs/
+artifacts/
 *.egg-info/
+
+# VS Code launch configurations are local to each workspace.
+**/.vscode/launch.json
+
+# Original data includes potentially private labelled PDF content; back it up separately.
+data/*
 
 # Model releases are tracked (models/**/*.traineddata + manifest.json);
 # keep training-only artifacts out of them.
@@ -11,3 +18,9 @@ models/**/*.lstm
 models/**/*.lstm-*
 models/**/*.list
 models/**/*.log
+models/
+
+# LLM-generated line images and transcriptions can contain private PDF content.
+llm_dataset/
+input_pdfs/
+llm_data_generation/.env

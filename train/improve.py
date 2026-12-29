@@ -1,4 +1,4 @@
-"""Continuous loop: labels + synthetic data -> fine-tune -> accuracy vs the Tesseract baseline."""
+"""Continuous loop: new labels in data/ -> split -> fine-tune -> accuracy vs the Tesseract baseline."""
 
 from __future__ import annotations
 
@@ -9,13 +9,13 @@ import json
 import math
 from pathlib import Path
 import re
-import shutil
 import sys
 import time
 
-from .common import digest, write_json
-from .config import Config
-from .dataset import import_real
+from data_generation.cli import split_with_config
+from data_generation.common import LABELLED_PREFIX, Config as DataConfig, image_for
+
+from .common import Config, digest, write_json
 from .evaluation import evaluate
 from .training import train
 
@@ -33,18 +33,15 @@ class LabelPair:
     fingerprint: str
 
 
-def label_pairs(directory: Path) -> dict[str, LabelPair]:
+def label_pairs(directory: Path, prefix: str = LABELLED_PREFIX) -> dict[str, LabelPair]:
     if not directory.is_dir():
-        raise FileNotFoundError(f"Labels directory missing: {directory}")
+        raise FileNotFoundError(f"Data folder missing: {directory}")
     pairs: dict[str, LabelPair] = {}
-    for gt in sorted(directory.glob("*.gt.txt")):
+    for gt in sorted(directory.glob(prefix + "*.gt.txt")):
         stem = gt.name.removesuffix(".gt.txt")
-        images = [directory / (stem + ext) for ext in (".png", ".tif")]
-        images = [path for path in images if path.is_file()]
-        if len(images) != 1:
-            raise ValueError(f"Expected exactly one PNG or TIF for {gt}")
-        fingerprint = digest(images[0].read_bytes() + gt.read_bytes())
-        pairs[stem] = LabelPair(stem, images[0], gt, fingerprint)
+        image = image_for(gt)
+        fingerprint = digest(image.read_bytes() + gt.read_bytes())
+        pairs[stem] = LabelPair(stem, image, gt, fingerprint)
     return pairs
 
 
@@ -68,18 +65,8 @@ def wait_for_labels(directory: Path, previous: dict[str, str], wait_seconds: flo
         changed = changed_labels(current, previous)
         if changed or wait_seconds <= 0 or (deadline is not None and time.monotonic() >= deadline):
             return current, changed
-        print(f"Waiting {wait_seconds:g}s for new or edited labels in {directory} ...", flush=True)
+        print(f"Waiting {wait_seconds:g}s for new or edited {LABELLED_PREFIX}* labels in {directory} ...", flush=True)
         time.sleep(wait_seconds)
-
-
-def stage_labels(destination: Path, pairs: list[LabelPair] | tuple[LabelPair, ...]) -> Path:
-    if destination.exists():
-        raise ValueError(f"Staging directory already exists: {destination}")
-    destination.mkdir(parents=True)
-    for pair in pairs:
-        shutil.copyfile(pair.image, destination / pair.image.name)
-        shutil.copyfile(pair.gt, destination / pair.gt.name)
-    return destination
 
 
 def comparison(report: dict, margin: float) -> dict:
@@ -116,14 +103,12 @@ def print_summary(iteration: int, label_count: int, split: str, result: dict) ->
 
 
 def improve(cfg: Config, args: argparse.Namespace) -> None:
-    synthetic = cfg.path("improve", "synthetic_dataset", args.synthetic_dataset)
-    labels_dir = cfg.path("improve", "labels", args.labels)
+    data_cfg = DataConfig.load(cfg.path("paths", "data_config"))
+    source_dir = data_cfg.path("paths", "data_dir", args.data)
+    data_dir = source_dir / "labelled" if (source_dir / "labelled").is_dir() else source_dir
     output = cfg.path("improve", "output", args.output)
     baseline_model = cfg.path("paths", "base_model")
     base_override = cfg.optional_path("improve", "base", args.base)
-    source = cfg.get("improve", "source_id", args.source_id)
-    test_labels = cfg.optional_path("improve", "real_test_labels", args.real_test_labels)
-    test_source = cfg.get("improve", "real_test_source_id", args.real_test_source_id)
     name = cfg.get("improve", "model_name", args.model_name)
     iterations = int(cfg.get("improve", "iterations", args.iterations))
     learning_rate = float(cfg.get("improve", "learning_rate", args.learning_rate))
@@ -140,48 +125,38 @@ def improve(cfg: Config, args: argparse.Namespace) -> None:
         raise ValueError("max-iterations, wait-seconds and timeout must be non-negative.")
     if split not in ("val", "test"):
         raise ValueError("Split must be val or test.")
-    if not synthetic.is_dir():
-        raise FileNotFoundError(f"Synthetic dataset missing: {synthetic}")
 
     history_path = output / "accuracy_history.json"
     history = json.loads(history_path.read_text(encoding="utf-8")) if history_path.is_file() else []
     if not isinstance(history, list):
         raise ValueError(f"Invalid accuracy history: {history_path}")
     last = history[-1] if history else {}
-    previous = last.get("label_fingerprints", {}) if last.get("labels_dir") == str(labels_dir.resolve()) else {}
+    previous = last.get("label_fingerprints", {}) if last.get("data_dir") == str(data_dir.resolve()) else {}
     previous_model = Path(last["model"]) if last.get("model") else None
     base_model = previous_model if previous_model is not None and previous_model.is_file() else (base_override or baseline_model)
 
     start = next_iteration(output)
     iteration = start
     while max_iterations == 0 or iteration < start + max_iterations:
-        current = label_pairs(labels_dir)
+        current = label_pairs(data_dir)
         changed = changed_labels(current, previous)
         if iteration > start and not changed:
-            current, changed = wait_for_labels(labels_dir, previous, wait_seconds, timeout)
+            current, changed = wait_for_labels(data_dir, previous, wait_seconds, timeout)
             if not changed:
                 print("No new or edited labels before the timeout; stopping.", flush=True)
                 break
         if not current:
-            raise ValueError(f"No labeled PNG/TIF + .gt.txt pairs found in {labels_dir}")
+            raise ValueError(f"No labelled {LABELLED_PREFIX}*.png|tif + .gt.txt pairs found in {data_dir}")
 
         iteration_dir = output / f"iter-{iteration:03d}"
         if iteration_dir.exists():
             raise ValueError(f"Iteration directory already exists: {iteration_dir}")
         iteration_dir.mkdir(parents=True)
-        dataset = iteration_dir / "dataset"
-        shutil.copytree(synthetic, dataset)
-        train_stage = stage_labels(iteration_dir / "incoming_train", list(current.values()))
-        import_real(dataset, train_stage, source, "train")
-        if test_labels is not None:
-            real_test = label_pairs(test_labels)
-            if real_test:
-                test_stage = stage_labels(iteration_dir / "incoming_test", list(real_test.values()))
-                import_real(dataset, test_stage, test_source, "test")
+        dataset, _ = split_with_config(data_cfg, output=iteration_dir / "dataset", data=args.data)
 
         model_name = f"{name}_iter{iteration:03d}"
         print(f"\nIteration {iteration}: fine-tuning from {base_model} on "
-              f"{len(current)} labeled lines plus synthetic data", flush=True)
+              f"{len(current)} labelled lines plus synthetic data", flush=True)
         model = train(dataset, iteration_dir / "model", base_model, model_name, iterations, learning_rate,
                       lstm_config=cfg.path("paths", "lstm_config"),
                       target_error_rate=float(cfg.get("train", "target_error_rate")),
@@ -198,7 +173,7 @@ def improve(cfg: Config, args: argparse.Namespace) -> None:
                         "dataset": str(dataset.resolve()),
                         "evaluation": str((iteration_dir / "evaluation").resolve()),
                         "split": split,
-                        "labels_dir": str(labels_dir.resolve()),
+                        "data_dir": str(data_dir.resolve()),
                         "labeled_lines": len(current),
                         "new_or_edited_labels": sorted(changed),
                         "label_fingerprints": {stem: pair.fingerprint for stem, pair in current.items()},

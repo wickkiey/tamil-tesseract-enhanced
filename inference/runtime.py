@@ -9,7 +9,7 @@ import unicodedata
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_LOG = PROJECT_ROOT / "runs" / "inference.log"
+DEFAULT_LOG = PROJECT_ROOT / "artifacts" / "inference.log"
 PSM_MODES = (3, 6, 7, 11, 13)
 
 

@@ -1,28 +1,25 @@
 from __future__ import annotations
 
-import base64
 import copy
 import hashlib
 import html
-import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import unicodedata
-import urllib.request
 from pathlib import Path
 
 import fitz
-import numpy as np
 import streamlit as st
 from PIL import Image
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
 
-from split_lines import extract_lines
-from ocr_confidence import tesseract_words
+from data_generation.label_helpers import extract_lines, tesseract_words
+from data_generation.split_dataset import label_stem, source_id as make_source_id, validate_source
 
 st.set_page_config(page_title="PDF line labeler", layout="wide")
 
@@ -47,22 +44,19 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-ROOT = Path(__file__).resolve().parent
 _TESS_CANDIDATES = [
     ROOT / "models/approved-v1/tam_historical.traineddata",
     ROOT / "assets/models/tam.traineddata",
 ]
 DEFAULT_TESSERACT = next((p for p in _TESS_CANDIDATES if p.is_file()), _TESS_CANDIDATES[-1])
-EASYOCR_TAMIL_MISSING = "வஷஸஹாிீுூெேைொோௌ்"
-
-CONFIG_PATH = Path(os.environ.get("LABELING_CONFIG", str(ROOT / "labeling_config.json")))
+CONFIG_PATH = Path(os.environ.get("LABELING_CONFIG", str(Path(__file__).resolve().parent / "labeling_config.json")))
 DEFAULT_CONFIG = {
     "tesseract_models": {
         "tesseract": "assets/models/tam.traineddata",
-        "finetuned": "runs/default/model/tam_historical.traineddata",
+        "finetuned": "artifacts/model/tam_historical.traineddata",
     },
     "default_tesseract_model": "finetuned",
-    "output_dir": "runs/labeled/dataset",
+    "output_dir": "data/labelled",
 }
 
 
@@ -147,83 +141,18 @@ def ocr_with_tesseract(image: Image.Image, model_path: str) -> tuple[str, list[t
     return result.stdout.strip(), words
 
 
-def ocr_with_ollama(image: Image.Image, model: str, url: str) -> str:
-    buffer = io.BytesIO()
-    image.convert("RGB").save(buffer, format="PNG")
-    encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
-    payload = {
-        "model": model,
-        "prompt": (
-            "Transcribe the Tamil text in this image exactly as printed. "
-            "Preserve punctuation and spacing. Output only the transcription, "
-            "with no explanation, labels or quotes."
-        ),
-        "images": [encoded],
-        "stream": False,
-        "options": {"temperature": 0},
-    }
-    request = urllib.request.Request(
-        url.rstrip("/") + "/api/generate",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(request, timeout=180) as response:
-        data = json.loads(response.read().decode("utf-8"))
-    text = (data.get("response") or "").strip()
-    return text.strip().strip('"').strip("'").strip()
-
-
-@st.cache_resource(show_spinner=False)
-def get_easyocr_reader(languages: tuple[str, ...]):
-    import easyocr
-    from easyocr.config import recognition_models
-
-    if "ta" in languages:
-        entry = recognition_models["gen1"]["tamil_g1"]
-        if EASYOCR_TAMIL_MISSING not in entry["characters"]:
-            entry["characters"] += EASYOCR_TAMIL_MISSING
-    return easyocr.Reader(list(languages), gpu=False, verbose=False)
-
-
-def ocr_with_easyocr(image: Image.Image, languages: list[str]) -> str:
-    reader = get_easyocr_reader(tuple(languages))
-    array = np.array(image.convert("RGB"))
-    results = reader.readtext(array, detail=0, paragraph=False)
-    return " ".join(results).strip()
-
-
-def extract_line(page: int, version: int, index: int, key: str, method: str,
-                 model_path: str | None = None, label: str = "Tesseract") -> None:
+def extract_line(page: int, version: int, index: int, key: str,
+                 model_path: str, label: str) -> None:
     info = st.session_state.processed.get(page)
     if not info or info["version"] != version or index >= len(info["lines"]):
         return
-    image = info["lines"][index]
-    words: list[tuple[str, float]] = []
     try:
-        if method == "tesseract":
-            model = model_path or str(DEFAULT_TESSERACT)
-            text, words = ocr_with_tesseract(image, model)
-        elif method == "ollama":
-            model = st.session_state.get("ollama_model", "qwen3-vl:8b")
-            url = st.session_state.get("ollama_url", "http://localhost:11434")
-            text = ocr_with_ollama(image, model, url)
-        elif method == "easyocr":
-            raw_langs = st.session_state.get("easyocr_langs", "ta")
-            languages = [part.strip() for part in raw_langs.split(",") if part.strip()] or ["ta"]
-            text = ocr_with_easyocr(image, languages)
-        else:
-            raise ValueError(f"Unknown extraction method: {method}")
-    except ImportError as exc:
-        st.session_state["extract_error"] = (
-            f"{method} unavailable: {exc}. For EasyOCR run: pip install easyocr"
-        )
-        return
-    except Exception as exc:
-        st.session_state["extract_error"] = f"{method} failed: {exc}"
+        text, words = ocr_with_tesseract(info["lines"][index], model_path)
+    except (OSError, RuntimeError, ValueError) as exc:
+        st.session_state["extract_error"] = f"tesseract failed: {exc}"
         return
     if not text:
-        st.session_state["extract_error"] = f"{method} returned empty text."
+        st.session_state["extract_error"] = "tesseract returned empty text."
         return
     st.session_state.texts[(page, version, index)] = text
     st.session_state.setdefault("extractions", {})[(page, version, index)] = {
@@ -232,7 +161,8 @@ def extract_line(page: int, version: int, index: int, key: str, method: str,
     st.session_state["extract_error"] = ""
 
 
-def save_dataset(processed: dict, texts: dict, out_dir: Path) -> tuple[int, int]:
+def save_dataset(processed: dict, texts: dict, out_dir: Path, source: str) -> tuple[int, int]:
+    validate_source(source)
     out_dir.mkdir(parents=True, exist_ok=True)
     saved = skipped = 0
     for page in sorted(processed):
@@ -246,7 +176,7 @@ def save_dataset(processed: dict, texts: dict, out_dir: Path) -> tuple[int, int]
             if not text:
                 skipped += 1
                 continue
-            stem = f"p{page + 1:03d}_l{i + 1:03d}"
+            stem = label_stem(source, page + 1, i + 1)
             image.save(out_dir / f"{stem}.png", dpi=(300, 300))
             (out_dir / f"{stem}.gt.txt").write_text(text + "\n", encoding="utf-8", newline="\n")
             saved += 1
@@ -258,7 +188,7 @@ if "page" not in ss:
     reset(ss)
 
 st.title("PDF to Tamil line labels")
-st.caption("Full page on the left, cropped lines on the right. Try Tesseract, Ollama or EasyOCR per line, then Save.")
+st.caption("Full page on the left, cropped lines on the right. Try Tesseract per line, then Save.")
 
 uploaded = st.file_uploader("Upload a scanned PDF", type=["pdf"])
 
@@ -391,18 +321,17 @@ with right_col:
                         color = "#1b7837" if confidence >= 90 else "#b36b00" if confidence >= 70 else "#b2182b"
                         parts.append(f"<span style='color:{color}'>{html.escape(word)} ({confidence:.0f}%)</span>")
                     st.markdown(" · ".join(parts), unsafe_allow_html=True)
-                buttons = [(label, "tesseract", path) for label, path in tesseract_buttons]
-                for row_start in range(0, len(buttons), 3):
-                    row = buttons[row_start:row_start + 3]
+                for row_start in range(0, len(tesseract_buttons), 3):
+                    row = tesseract_buttons[row_start:row_start + 3]
                     row_cols = st.columns(len(row))
-                    for offset, (label, method, model_path) in enumerate(row):
+                    for offset, (label, model_path) in enumerate(row):
                         with row_cols[offset]:
                             st.button(
                                 label,
                                 key=f"ext_{page}_{version}_{i}_{row_start + offset}",
                                 width="stretch",
                                 on_click=extract_line,
-                                args=(page, version, i, widget_key, method, model_path, label),
+                                args=(page, version, i, widget_key, model_path, label),
                             )
             st.divider()
     else:
@@ -414,22 +343,29 @@ if ss.get("extract_error"):
 
 st.divider()
 st.subheader("Save")
-out_dir = st.text_input("Output folder (image + .gt.txt pairs)", value=CONFIG.get("output_dir", "runs/labeled/dataset"))
+out_dir = resolve_path(st.text_input("Data folder (l_<source>_pNNN_lNNN.png + .gt.txt)",
+                                     value=CONFIG.get("output_dir", "data/labelled")))
+source = st.text_input("Source ID (letters, digits, hyphens; one per book/PDF)",
+                       value=make_source_id(Path(uploaded.name).stem), key=f"source_{file_id}")
 
 processed_count = len(ss.processed)
 if processed_count:
     st.caption(f"{processed_count} page(s) processed in this session.")
     if st.button("Save labeled lines", type="primary"):
-        saved, skipped = save_dataset(ss.processed, ss.texts, Path(out_dir))
-        st.success(f"Saved {saved} line pair(s) to {Path(out_dir).resolve()}. Skipped {skipped} empty line(s).")
-        if saved and skipped:
-            st.warning("Lines with empty text are not saved; fill them in and save again to add them.")
+        try:
+            saved, skipped = save_dataset(ss.processed, ss.texts, out_dir, source)
+        except ValueError as exc:
+            st.error(str(exc))
+        else:
+            st.success(f"Saved {saved} line pair(s) to {out_dir.resolve()}. Skipped {skipped} empty line(s).")
+            if saved and skipped:
+                st.warning("Lines with empty text are not saved; fill them in and save again to add them.")
 else:
     st.caption("No pages processed yet.")
 
-with st.expander("How to load the saved folder into training"):
+with st.expander("How to train on the saved lines"):
     st.code(
-        "python -m train import-real --dataset runs/mixed-v1/dataset "
-        f"--directory {out_dir} --source-id book001 --split train",
+        "python -m data_generation split --overwrite   # data/ -> artifacts/dataset\n"
+        "python -m train train --dataset artifacts/dataset",
         language="powershell",
     )

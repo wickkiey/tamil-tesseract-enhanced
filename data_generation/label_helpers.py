@@ -1,10 +1,70 @@
+"""Labeller helpers: Tesseract word confidence, and splitting a page image into line crops.
+
+Also runnable standalone: ``python -m data_generation.label_helpers --image page.png --output lines``.
+"""
+
 from __future__ import annotations
 
 import argparse
+import csv
+from io import StringIO
 from pathlib import Path
+import subprocess
+import tempfile
 
 import numpy as np
 from PIL import Image
+
+
+def parse_words(tsv: str) -> list[tuple[str, float]]:
+    reader = csv.DictReader(StringIO(tsv), delimiter="\t")
+    words: list[tuple[str, float]] = []
+    for row in reader:
+        text = (row.get("text") or "").strip()
+        if not text:
+            continue
+        try:
+            confidence = float(row.get("conf", ""))
+        except (TypeError, ValueError):
+            continue
+        if confidence < 0:
+            continue
+        words.append((text, confidence))
+    return words
+
+
+def confidence_from_words(words: list[tuple[str, float]]) -> float | None:
+    if not words:
+        return None
+    total = sum(len(text) for text, _ in words)
+    return sum(confidence * len(text) for text, confidence in words) / total
+
+
+def parse_confidence(tsv: str) -> float | None:
+    return confidence_from_words(parse_words(tsv))
+
+
+def tesseract_words(image: Image.Image, model_path: str) -> list[tuple[str, float]]:
+    model = Path(model_path)
+    if not model.is_file():
+        raise FileNotFoundError(f"Tesseract model not found: {model}")
+    with tempfile.TemporaryDirectory() as tmp:
+        image_path = Path(tmp) / "line.png"
+        image.convert("L").save(image_path)
+        config_path = Path(tmp) / "line_tsv"
+        config_path.write_text("tessedit_create_tsv 1\n", encoding="utf-8")
+        result = subprocess.run(
+            ["tesseract", str(image_path), "stdout", "--tessdata-dir", str(model.parent),
+             "-l", model.stem, "--oem", "1", "--psm", "7", str(config_path)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or "tesseract failed")
+    return parse_words(result.stdout)
+
+
+def tesseract_confidence(image: Image.Image, model_path: str) -> float | None:
+    return confidence_from_words(tesseract_words(image, model_path))
 
 
 def otsu_threshold(gray: np.ndarray) -> int:
@@ -139,7 +199,7 @@ def main() -> None:
     parser.add_argument("--min-gap", type=int, default=0, help="Merge rows separated by <= this many pixels")
     parser.add_argument("--min-height", type=int, default=10, help="Discard bands shorter than this")
     parser.add_argument("--padding", type=int, default=4, help="Pixels of margin around each crop")
-    parser.add_argument("--save-gt", action="store_true", help="Also write empty .gt.txt stubs for import-real")
+    parser.add_argument("--save-gt", action="store_true", help="Also write empty .gt.txt stubs to fill in")
     parser.add_argument("--invert", action="store_true", help="Treat light text on dark background as ink")
     args = parser.parse_args()
 
