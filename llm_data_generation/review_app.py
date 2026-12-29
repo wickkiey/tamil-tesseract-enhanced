@@ -57,7 +57,7 @@ with st.form("review_batch"):
     for item in items:
         with st.container(border=True):
             st.caption(item.stem)
-            st.image(item.image, alt=f"Line image {item.stem}")
+            st.image(item.image, width=700)
             edits[item.stem] = st.text_area("Transcription", value=item.transcription,
                                             key=f"text_{item.stem}", height=100)
             if st.checkbox("Delete this pair", key=f"delete_{item.stem}"):

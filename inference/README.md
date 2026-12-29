@@ -1,5 +1,9 @@
 # Inference: download the pinned model and run it locally
 
+> For the canonical end-to-end setup, data, training, evaluation, promotion,
+> and inference workflow, use the repository [README](../README.md). This
+> document is a detailed reference for inference.
+
 All inference code lives in this folder:
 
 ```text

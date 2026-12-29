@@ -1,5 +1,9 @@
 # Data generation (`data_generation/`)
 
+> For the canonical end-to-end setup, data, training, evaluation, promotion,
+> and inference workflow, use the repository [README](../README.md). This
+> document is a detailed reference for this package.
+
 Everything that creates Tamil line data lives here: asset setup, synthetic
 rendering, the PDF labeller, and the splitter that turns the data folder into a
 training dataset. Run every command from the repository root as

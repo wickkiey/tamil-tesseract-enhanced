@@ -1,401 +1,360 @@
-# Tamil typography dataset and Tesseract fine-tuning
+# Tamil OCR dataset, training, and inference
 
-**Detailed workflow:** [Adding datasets, training, model export and inference examples](docs/DATASET_TRAINING_INFERENCE.md).
+This repository creates Tamil OCR training data, fine-tunes a Tesseract 5 LSTM
+model, evaluates it, and runs OCR on new images.
 
-A native-Windows Python CLI that downloads licensed fonts, renders synthetic
-Tamil text lines, generates Tesseract training files, fine-tunes the floating-point
-Tamil LSTM model, selects a checkpoint using validation BCER, and prints baseline
-versus fine-tuned accuracy on an untouched test set.
+Use this README for the complete workflow. The package guides are reference
+documentation:
 
-## Code layout and configuration
+- [Data creation and splitting](data_generation/README.md)
+- [Training stages](train/README.md)
+- [Local inference](inference/README.md)
 
-Data code is in [`data_generation/`](data_generation/) (config
-[`data_generation/config.toml`](data_generation/config.toml)): asset setup,
-synthetic lines, the PDF labeller and the train/val/test split.
-Training code is in [`train/`](train/), with one module per stage and a single
-config file, [`train/config.toml`](train/config.toml). **See
-[train/README.md](train/README.md)** for a short run section for each stage.
+## 1. Install prerequisites
 
-Original synthetic `s_*`, human-labelled `l_*`, and Claude `llm_*` line pairs
-live in `data/synthetic/`, `data/labelled/`, and `data/llm/`, respectively.
-Review Claude lines with `streamlit run llm_data_generation/review_app.py`;
-approved pairs become `l_*` labels. Only synthetic and labelled pairs are used
-by default, and training rejects datasets containing unreviewed `llm_*` pairs. Generated
-outputs (split datasets, models, evaluations, improve iterations, releases) go
-to `artifacts/`.
+Requirements:
 
-```bash
-python -m data_generation setup        # fonts + base model -> assets/
-python -m data_generation synthetic    # data/synthetic/s_*
-python -m data_generation label        # Streamlit labeller -> data/labelled/l_*
-python -m data_generation split        # data/ sources -> artifacts/dataset
-python -m train train --dataset artifacts/dataset
-python -m train evaluate               # saves accuracy to models/<name>/
-python -m train improve                # new labels -> re-split -> fine-tune -> accuracy loop
-```
+- Python 3.10 or newer
+- Tesseract 5 with `tesseract`, `combine_tessdata`, `lstmtraining`,
+  and `lstmeval` on `PATH`
+- Internet access for the initial setup downloads
 
-Command-line flags override the config (`python -m data_generation synthetic --lines 500`).
+Create and activate a virtual environment from the repository root:
 
-## What the dataset covers
-
-Six rendering profiles are provided in [profiles.json](data_generation/profiles.json):
-
-| Profile | Typeface and shaping | Purpose |
-|---|---|---|
-| modern_sans | Noto Sans Tamil | Modern sans-serif |
-| modern_serif | Noto Serif Tamil | Modern serif |
-| korkai_modern | Korkai, stylistic sets disabled | Modern comparison |
-| korkai_historical | Korkai, `ss01`, `ss02`, `ss03` enabled | Traditional ai, long-vowel and other alternate forms |
-| vaagai_archival | Vaagai, stylistic sets disabled | Archival woodcut revival |
-| vaagai_alternates | Vaagai, `ss01`, `ss02` enabled | Additional historical alternates |
-
-The downloaded Noto fonts do **not** have historical stylistic sets. The pipeline
-does not pretend that applying `ss01` to them creates old Tamil.
-
-Korkai is a publishing revival based on metal type; Vaagai revives early Tamil
-woodcut designs from 1714 and 1723. These are useful historical-type proxies, not
-a claim that every old book uses precisely these forms.
-
-Before rendering, the pipeline checks Unicode cmap coverage and enabled GSUB
-features. It then compares pixels with features disabled/enabled. A historical
-profile that changes no target probe is rejected. `synthetic` writes these to
-`data/synthetic/meta/`, next to `synthetic.json`:
-
-- `font_probe.json`: changed-pixel counts per target cluster and font hash.
-- `probe_*.png`: comparison sheets; **left = features off, right = configured features**.
-  Row order: `லை ளை ணை னை ணா றா னா கி கீ சி சீ தி தீ ணொ ணோ றொ றோ னொ னோ ஔ ஊ`.
-
-Inspect these sheets against your book specimens before scaling up. Pixel changes
-prove that alternate shaping happened, not that a particular book's glyphs match.
-
-**Actual Vatteluttu is not included.** It needs a separately verified font and
-expert-approved mapping into the desired transcription script. This pipeline
-currently preserves the existing Tamil model's charset; it does not implement
-charset expansion or legacy-font encoding conversion.
-
-## Requirements
-
-- Python 3.10+.
-- Tesseract 5 with `tesseract`, `combine_tessdata`, `lstmtraining`, and `lstmeval\
-  on PATH.
-- Pillow with RAQM/HarfBuzz support. The pipeline fails explicitly if shaping is
-  unavailable; it never silently falls back to drawing unshaped Tamil.
-- Internet access for initial asset downloads only. Images and transcriptions
-  remain local and are not uploaded.
-
-From the repository root:
-
-```bash
+```powershell
 python -m venv .venv
-# activate the virtual environment, then:
+.\\.venv\\Scripts\\Activate.ps1
 python -m pip install -r requirements.txt
-# Tesseract 5 with training tools must be on PATH
 ```
 
-Downloads include font/model license files and `assets/provenance.json` with URLs
-and SHA-256 hashes. Existing downloads are reused. Upstream URLs can change;
-preserve your assets and provenance for reproducibility.
+Verify Tesseract:
 
-## One-command complete flow
+```powershell
+tesseract --version
+combine_tessdata --help
+lstmtraining --help
+lstmeval --help
+```
 
-`python -m train run` splits synthetic and labelled sources (using
-`data_generation/config.toml`), trains and evaluates in one go. It does not
-download assets or generate data, so create the data first. Small smoke test:
+Download the fonts and the floating-point Tamil base model:
 
-```bash
+```powershell
 python -m data_generation setup
+```
+
+Downloaded assets are stored under `assets/`. The pipeline uses
+`assets/models/tam.traineddata` as the default base model. Do not replace it
+with an integerized `tessdata_fast` model.
+
+## 2. Create data
+
+Choose one or combine both of these sources.
+
+### Synthetic data
+
+Generate shaped Tamil text-line images:
+
+```powershell
+python -m data_generation synthetic
+```
+
+The default creates files under `data/synthetic/`. Images and labels are named
+with matching stems:
+
+```text
+s_<id>_<profile>_<variant>.png
+s_<id>_<profile>_<variant>.gt.txt
+```
+
+For a small smoke test:
+
+```powershell
 python -m data_generation synthetic --lines 30 --variants 1
+```
+
+For a larger custom corpus:
+
+```powershell
+python -m data_generation synthetic ^
+  --corpus assets/corpora/tamil-v2.txt ^
+  --lines 2000 --variants 3 --overwrite
+```
+
+`--overwrite` replaces only existing `s_*` synthetic files and synthetic
+metadata. It does not delete `l_*` labelled files.
+
+### Label real PDF lines
+
+Open the PDF labeller:
+
+```powershell
+python -m data_generation label
+```
+
+Transcriptions are saved under `data/labelled/` as:
+
+```text
+l_<source>_p<page>_l<line>.png
+l_<source>_p<page>_l<line>.gt.txt
+```
+
+Use representative, correctly transcribed pages. Human-labelled data is
+normally the best way to test real historical typography.
+
+Each ground-truth file must contain exactly one Unicode NFC text line.
+Typography changes the image; the Unicode transcription does not change.
+
+### Optional Claude/LLM data
+
+Review pending Claude-generated pairs before they are used:
+
+```powershell
+streamlit run llm_data_generation/review_app.py
+```
+
+Approved pairs become `l_*` pairs in `data/labelled/`. Rejected pairs move to
+`data/rejected/`. Pending `llm_*` pairs are not allowed in training datasets.
+After approval, always create a new split.
+
+See [llm_data_generation/](llm_data_generation/) for the batch notebooks.
+
+## 3. Build the train/validation/test split
+
+By default, the splitter uses synthetic and human-labelled data:
+
+```powershell
+python -m data_generation split
+```
+
+This creates `artifacts/dataset/` with:
+
+```text
+artifacts/dataset/
+  train/
+  val/
+  test/
+  manifest.json
+  split.json
+```
+
+Use a new output folder when creating a different dataset:
+
+```powershell
+python -m data_generation split ^
+  --output artifacts/dataset-v2 ^
+  --val-ratio 0.1 --test-ratio 0.15 --seed 42 --overwrite
+```
+
+Splits are leakage-safe:
+
+- identical text, identical images, and pages of a labelled source stay together;
+- adding data does not move existing groups to another split;
+- the test split is not used for training.
+
+Do not edit files inside `artifacts/dataset/`. Correct source pairs under
+`data/synthetic/` or `data/labelled/`, then rebuild the split.
+
+## 4. Train and evaluate
+
+Always use a new output directory for each experiment.
+
+```powershell
+python -m train train ^
+  --dataset artifacts/dataset ^
+  --output artifacts/model-experiment01 ^
+  --iterations 1000
+
+python -m train evaluate ^
+  --dataset artifacts/dataset ^
+  --model artifacts/model-experiment01/tam_historical.traineddata ^
+  --output artifacts/evaluation-experiment01 ^
+  --name experiment01
+```
+
+The training command:
+
+1. creates `.box` and `.lstmf` files for train/validation lines;
+2. fine-tunes the base LSTM;
+3. scores checkpoints on the validation split;
+4. exports the best checkpoint as `tam_historical.traineddata`;
+5. never uses the test split for training.
+
+Training and validation characters unsupported by the base charset are handled
+automatically. Compatible curly quotes and em/en dashes are normalized.
+Unsupported characters are skipped for those splits. These changes are recorded
+in `charset_cleaning.json`; source labels and test text are not modified.
+
+Evaluation reports character accuracy, CER, word accuracy, WER,
+grapheme accuracy, exact-line accuracy, and target-cluster accuracy.
+The baseline is `assets/models/tam.traineddata` unless `--base` is supplied.
+
+For a first smoke run:
+
+```powershell
 python -m train run --output artifacts/my-smoke --iterations 50
 ```
 
-This renders 180 image/text pairs into `data/synthetic/`. `--lines` counts unique
-transcriptions; multiply by six profiles and `--variants` to get the number of
-images. The split assigns whole text/page groups to train/val/test by a seeded
-hash (about 80/10/10 by default), so exact per-split counts depend on the data.
+`run` splits the data, trains, and evaluates in one command. It does not
+download assets or generate data, so run `setup` and create data first.
 
-Larger first experiment (`--overwrite` replaces existing `s_*` files and keeps
-`l_*` labelled lines):
+### Model and model-clean folder names
 
-```bash
-python -m data_generation synthetic --lines 1000 --variants 3 --overwrite
-python -m train run --output artifacts/experiment01 --iterations 5000
+Folder names are experiment labels, not model types.
+
+- `artifacts/model/` is the default output from `train/config.toml`.
+- `artifacts/model-clean/` is a completed run created with
+  `--output artifacts/model-clean`.
+- `model-clean` means “the output folder was named model-clean”; it does not
+  mean that the model is a different product or format.
+
+Use the folder containing
+`tam_historical.traineddata` and `training.json` for the trained model.
+Before using a run, confirm that `training.json` exists and `test_used_for_training`
+is `false`.
+
+## 5. Improve with labelled data
+
+After adding or correcting `l_*` lines, run one improvement iteration:
+
+```powershell
+python -m train improve --once
 ```
 
-This produces 18,000 synthetic pairs. Training time depends on the CPU and line
-lengths. Fifty iterations verifies plumbing; it is not enough to certify a
-production model. More iterations do not guarantee better held-out accuracy.
+To keep watching for new labels:
 
-Always use a **new output directory**. Existing nonempty outputs are rejected to
-avoid mixing datasets, checkpoints or metrics from different experiments.
-
-### Local Git repository
-
-Source code, tests, profiles, configs, dependency requirements, this
-documentation and shareable model releases under
-`models\` are tracked. `assets\`, `artifacts\`, `data\`, virtual
-environments and Python caches are ignored. Synthetic lines, split datasets and
-training checkpoints remain available locally but are not stored in Git. Use the
-setup/synthetic commands to recreate them (for example
-`python -m data_generation synthetic --lines 1000 --variants 3`), and preserve
-asset provenance and hashes for exact reproducibility.
-
-Committed model releases follow the layout documented in [models/README.md](models/README.md).
-Each release directory contains the exported `.traineddata` plus a `manifest.json\
-with its hash, dataset version, training settings and metrics. `models/approved-v1\
-is the current smoke model; keep it for rollback and add future releases alongside
-it as `models/candidate-v2`, and so on.
-
-### Corpus and augmentation
-
-The built-in starter has 1,728 composed Tamil sentences and three diagnostic
-word-list lines. It is original demonstration text, not a production language
-corpus; review grammar and replace it with representative, licensed text.
-The maximum built-in `--lines` is 1,731.
-
-One diagnostic line is pinned to each split by `split`, and each includes all 13 syllable
-examples from the old/new mapping chart: `ணா றா னா`, `ணை லை ளை னை`, and
-`ணொ றொ னொ ணோ றோ னோ`. Historical and modern font profiles render these same
-transcriptions with their configured glyph forms. Their accuracy is a **glyph
-stress test**, not independent language generalization. Metrics separate
-diagnostic and ordinary text.
-
-For your own UTF-8 corpus, provide one text line per line:
-
-```bash
-python -m data_generation synthetic \
-  --corpus corpus.txt --lines 2000 --variants 3 --overwrite
-python -m train run --output artifacts/custom01 --iterations 5000
+```powershell
+python -m train improve --margin 0.02
 ```
 
-Custom corpora are not modified with diagnostic lines. Check
-`data/synthetic/meta/synthetic.json` for target occurrence counts; an absent target is
-not measurable. The renderer refuses unsupported characters instead
-of using font fallback.
-
-Variant 0 is clean. Additional variants use small rotation, blur, and speckle
-noise. Sizes vary between 40, 48 and 56 pixels. Noise is deterministic with
-`--seed` (default 42), and rotation expands the canvas rather than clipping marks.
-These are modest scan proxies, not simulations of all historical printing defects.
-
-## Individual stages
-
-```bash
-python -m data_generation setup
-python -m data_generation synthetic --lines 100 --variants 2
-python -m data_generation split --output artifacts/dataset01
-python -m train train \
-  --dataset artifacts/dataset01 --output artifacts/model01 \
-  --iterations 1000 --learning-rate 0.0001
-python -m train evaluate \
-  --dataset artifacts/dataset01 --model artifacts/model01/tam_historical.traineddata \
-  --output artifacts/metrics01
-```
-
-Every image has a same-stem `.gt.txt` containing exactly one UTF-8 NFC text line.
-Typography changes the image, **not the Unicode label**.
+Each iteration rebuilds the split, fine-tunes from the previous model, and
+compares baseline versus fine-tuned accuracy.
 
 ```text
-data/
-  synthetic/   s_*.png, s_*.gt.txt and meta/
-  labelled/    l_*.png and l_*.gt.txt
-  llm/         llm_*.png and llm_*.gt.txt
-
-artifacts/dataset/          (written by `python -m data_generation split`)
-  manifest.json
-  split.json
-  train/
-    <id>.png
-    <id>.gt.txt
-    <id>.box
-    <id>.lstmf
-  val/
+artifacts/improve/
+  accuracy_history.json
+  iter-001/
+    dataset/
+    model/
+    evaluation/
+  iter-002/
     ...
-  test/
-    <id>.png
-    <id>.gt.txt
 ```
 
-`split` groups lines that share a transcription, an identical image, or a
-labelled page, so a group never crosses splits. Each group's split comes from a
-seeded hash (`--seed`, `--val-ratio`, `--test-ratio`), so adding data never
-moves existing groups. Use `--include synthetic` or `--include labelled` to split
-only one kind, and `--overwrite` to replace an existing split dataset.
+## 6. Promote the best model
 
-The native training stage uses standard whole-line LSTM boxes and the explicit
-[training config](train/lstm.train). Training lists use LF, not Windows CRLF:
-native `lstmtraining` otherwise includes the CR in the filename.
-Unsupported curly quotes and en/em dashes are normalized when compatible with the
-base charset; train/validation lines with other unsupported characters are skipped.
-See `charset_cleaning.json` in the model output. Source labels and test evaluation
-text remain unchanged.
+Select the best completed improve iteration and copy it into a release:
 
-The original model's full unicharset, recoder and dictionaries are retained. Only
-the LSTM is adapted. Use the provided `tessdata_best` floating-point model, not an
-integerized `tessdata_fast` model.
-
-## Adding real data later
-
-Label lines from a PDF with the Streamlit labeller:
-
-```bash
-python -m data_generation label    # or: streamlit run data_generation/label_pdf.py
+```powershell
+python -m train promote
 ```
 
-It saves each line into `data/labelled/` as `l_<source>_p001_l002.png` + `.gt.txt`; the
-source id (letters, digits, hyphens) defaults to the PDF file name. Labeller
-settings are in `data_generation/labeling_config.json`.
+The default ranking metric is character accuracy. The promotion command writes:
 
-`split` assigns labelled lines to train/val/test
-**per page**. A book can appear in several splits, but all lines of one page stay
-together, and identical normalized transcriptions or identical images never cross
-splits.
-
-Then re-split and train into a fresh output directory:
-
-```bash
-python -m data_generation split --output artifacts/dataset02
-python -m train train \
-  --dataset artifacts/dataset02 --output artifacts/model02 \
-  --base artifacts/model01/tam_historical.traineddata --iterations 5000
-python -m train evaluate \
-  --dataset artifacts/dataset02 --model artifacts/model02/tam_historical.traineddata \
-  --output artifacts/metrics02
+```text
+artifacts/releases/<model_name>/
+  tam_historical.traineddata
+  accuracy.json
+  metrics.json
+  manifest.json
 ```
 
-The baseline for evaluation remains the original downloaded `tam` unless you
-explicitly override `--base`. Real and synthetic scores are reported separately.
-Do not edit split dataset files in place: their recorded hashes are validated.
-Correct the pair in `data/` and re-run `split` instead.
+It also updates `data_generation/labeling_config.json` so the Streamlit labeller
+uses the promoted model.
 
-### Continuous labelling and fine-tuning
+To rank by CER instead:
 
-`python -m train improve` runs the whole improvement cycle as one script: it
-watches the `l_*` labelled lines in `data/labelled/`, re-splits `data/` into
-`artifacts/improve/iter-NNN/dataset`, fine-tunes from the previous iteration's
-model, and prints baseline (Tesseract) versus fine-tuned accuracy. It waits for new
-or edited labels, then repeats until the fine-tuned model beats Tesseract on the
-test split. Real val/test lines come from the page-level split.
-
-```bash
-python -m train improve --once                 # one iteration now
-python -m train improve --margin 0.02          # require +2pp character accuracy
-python -m train improve --data data
+```powershell
+python -m train promote --metric cer --split test --force
 ```
 
-Every iteration writes `artifacts/improve/iter-NNN/{dataset,model,evaluation}` and
-appends baseline/fine-tuned metrics to `artifacts/improve/accuracy_history.json`.
-Re-running resumes from the last exported model. See
-[train/README.md](train/README.md#improve-continuous-labelling--fine-tuning) for
-the full option list.
+## 7. Run OCR
 
-Then promote the best iteration and point the labeller at it:
+For an experimental model, use the Tesseract CLI directly:
 
-```bash
-python -m train promote        # -> artifacts/releases/<model_name>/ + data_generation/labeling_config.json
+```powershell
+tesseract path/to/line001.png stdout ^
+  --tessdata-dir artifacts/model-experiment01 ^
+  -l tam_historical --oem 1 --psm 7
 ```
 
-It ranks iterations by character accuracy (or `--metric cer`), copies the winner
-with its metrics/manifest, and switches Streamlit's default Tesseract model to it.
-Streamlit extraction now also shows word-level Tesseract confidences under each
-labelled line (green >= 90%, orange >= 70%, red below 70%).
+For a model under a release folder:
 
-## Accuracy reports
-
-The terminal prints baseline/fine-tuned:
-
-- Unicode code-point CER and character accuracy.
-- WER.
-- Grapheme-cluster accuracy and exact-line accuracy.
-- `ai`, `nedil` and pulli reference-cluster accuracy with denominators.
-
-`evaluation/metrics.json` also contains per-font, per-category, real/synthetic,
-ordinary/diagnostic and real-source metrics, cluster-specific scores, confusion
-counts, model hashes and dataset-manifest hash. `predictions.json` stores every
-reference and hypothesis for inspection.
-
-Error rates use Levenshtein edits divided by reference length and may exceed
-100% when there are many insertions. Accuracy is `max(0, 1 - error_rate)`.
-Missing target occurrences are unmeasurable, not 100% correct. Output is normalized
-to NFC and trimmed at the edges; internal whitespace and punctuation are retained.
-
-Validation checkpoint selection uses `lstmeval` BCER, which is an internal LSTM
-metric and is **not interchangeable** with the reported held-out Unicode CER.
-Test samples never enter training or checkpoint selection.
-
-Synthetic variants of the same normalized line stay in one split. Fonts are
-shared across splits: these scores measure **unseen text in known fonts**, not
-unseen-typeface or historical-book generalization. Evaluation uses OEM 1 / PSM 7
-on cropped lines; it does not measure full-page layout/line segmentation.
-
-### Verified native Windows smoke run
-
-The implementation was exercised with Tesseract 5.5 and Python 3.12 on 180
-synthetic pairs, 50 training iterations, and 18 held-out line images representing
-only three unique transcriptions (including one diagnostic word list):
-
-| Metric | Original Tamil | Fine-tuned |
-|---|---:|---:|
-| Code-point CER | 13.93% | 12.81% |
-| Character accuracy | 86.07% | 87.19% |
-| Grapheme accuracy | 78.79% | 81.25% |
-| WER | 57.02% | 52.63% |
-| ai cluster accuracy | 80.56% | 83.33% |
-| nedil cluster accuracy | 77.78% | 83.33% |
-| Exact-line accuracy | 0% | 0% |
-
-These small synthetic-only numbers establish that the flow works, **not that the
-model is ready for real historical documents**. Retain modern and real historical
-holdouts before adopting a model. Results can differ with assets and tool versions.
-
-## Using the exported model
-
-Committed releases live under `models\` (see [models/README.md](models/README.md)).
-For a step-by-step guide to running the latest committed model on new images, see
-[inference/README.md](inference/README.md). For example, the current smoke release
-is `models/approved-v1/tam_historical.traineddata` with its metadata in
-`models/approved-v1/manifest.json`.
-
-The [inference package](inference/) can download the pinned model, select it
-explicitly, print Unicode Tamil, and save UTF-8 output:
-
-```bash
-python -m inference download
-image=$(ls artifacts/dataset/test/*.png | head -n 1)
-python -m inference run --image "$image" --psm 7 --output artifacts/inference/demo-line.txt
+```powershell
+python -m inference run ^
+  --image path/to/line001.png ^
+  --model artifacts/releases/tam_historical/tam_historical.traineddata ^
+  --psm 7 --output line001.txt
 ```
 
-`download` is optional when you already have `models/approved-v1/tam_historical.traineddata`.
-Use `--model <path>` to select a different release. Choose a new output filename if
-it already exists. For page/block modes, Python API usage and real-data versioning,
-see the [detailed guide](docs/DATASET_TRAINING_INFERENCE.md) and the
-[inference guide](inference/README.md).
+Use PSM 7 for a clean, single text line. The repository's inference package
+defaults to PSM 7 and returns UTF-8 text.
 
-No system model is overwritten. Point Tesseract to the release directory:
+The inference package also provides a Python API:
 
-```bash
-tesseract line.png stdout --tessdata-dir models/approved-v1 -l tam_historical --oem 1 --psm 7
+```python
+from pathlib import Path
+from inference import recognize
+
+text = recognize(
+    image=Path("path/to/line001.png"),
+    model=Path("artifacts/model-experiment01/tam_historical.traineddata"),
+    psm=7,
+)
+print(text)
 ```
 
-Use a suitable page segmentation mode for full-page input, and evaluate that
-page-level pipeline separately.
+Inference is line recognition, not page layout analysis. Crop and rotate pages
+before OCR; the package does not detect page layout or correct spelling.
 
-## Tests
+## 8. What to keep
 
-```bash
-python -m data_generation setup
-python -m unittest discover -s tests -v
+Preserve these items for reproducible experiments:
+
+- `data/synthetic/meta/synthetic.json`
+- `data/labelled/` and `data/llm/.reviewed/`
+- `artifacts/dataset/split.json`
+- `artifacts/dataset/manifest.json`
+- training and evaluation output folders
+- model hash and metrics
+- Tesseract/Python versions
+- font and asset provenance under `assets/provenance.json`
+
+For published releases, keep the `.traineddata` file and `manifest.json`
+together. Keep previous releases available for rollback.
+
+## 9. Configuration
+
+- Data settings: [data_generation/config.toml](data_generation/config.toml)
+- Font profiles: [data_generation/profiles.json](data_generation/profiles.json)
+- Training settings: [train/config.toml](train/config.toml)
+- Labeller models: [data_generation/labeling_config.json](data_generation/labeling_config.json)
+
+Command-line values override config values. For example:
+
+```powershell
+python -m train train --iterations 5000
+python -m train --config my-config.toml train
+python -m data_generation synthetic --lines 500 --variants 2
 ```
 
-Tests cover Tamil metrics, normalization, empty predictions, subprocess failures,
-split leakage, deterministic generation, and **actual pixel changes for
-all seven key Korkai ai/nedil clusters**. Font integration tests are skipped if
-assets have not been downloaded.
+## 10. Troubleshooting
 
-## Sources
+| Problem | Check |
+|---|---|
+| `lstmtraining` or `lstmeval` is not found | Add Tesseract's executable directory to `PATH` |
+| Training output already exists | Choose a new empty `--output` folder |
+| Dataset contains unreviewed `llm_*` pairs | Review or remove pending pairs, then rebuild the split |
+| Unsupported characters are skipped | Inspect `charset_cleaning.json` |
+| Model cannot load | Ensure `--tessdata-dir` is a folder and `-l` matches the `.traineddata` stem |
+| OCR output is empty | Check crop, contrast, orientation, PSM, and model path |
+| Tamil terminal output looks wrong | Write with `--output` and open as UTF-8 |
 
-- [Official tesstrain dataset format](https://github.com/tesseract-ocr/tesstrain)
-- [Tesseract LSTM training](https://tesseract-ocr.github.io/tessdoc/tess5/TrainingTesseract-5.html)
-- [tessdata_best models](https://github.com/tesseract-ocr/tessdata_best)
-- [Korkai font and license](https://tamilfontstudio.net/fonts/korkai)
-- [Vaagai font and license](https://tamilfontstudio.net/fonts/vaagai)
-- [Noto Tamil fonts](https://github.com/google/fonts)
+## Documentation map
+
+Use the root README as the canonical end-to-end procedure:
+
+- [Data guide](data_generation/README.md): data formats, synthetic profiles,
+  labelling, splitting, and LLM review
+- [Training guide](train/README.md): stage options and output layout
+- [Inference guide](inference/README.md): model downloads, CLI, PSM, and API
+- [Detailed architecture and limitations](docs/DATASET_TRAINING_INFERENCE.md)

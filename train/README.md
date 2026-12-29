@@ -1,5 +1,9 @@
 # Training pipeline (`train/`)
 
+> For the canonical end-to-end setup, data, training, evaluation, promotion,
+> and inference workflow, use the repository [README](../README.md). This
+> document is a detailed reference for the training stages.
+
 Fine-tunes a Tesseract LSTM model on a dataset built by
 [`python -m data_generation split`](../data_generation/README.md) and measures
 accuracy. Run every command from the repository root as `python -m train <stage>`.
